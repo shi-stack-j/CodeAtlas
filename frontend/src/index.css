@@ -1,0 +1,296 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  html.dark {
+    color-scheme: dark;
+    --atlas-bg: 4 7 13;
+    --atlas-surface: 9 14 26;
+    --atlas-panel: 13 21 38;
+    --atlas-elevated: 19 30 54;
+    --atlas-border: 27 40 66;
+    --atlas-border-subtle: rgba(148, 163, 184, 0.14);
+    --atlas-text: 241 245 249;
+    --atlas-muted: 148 163 184;
+    --atlas-dim: 100 116 139;
+    --atlas-shadow-panel: 0 0 0 1px rgba(148, 163, 184, 0.09), 0 24px 60px -15px rgba(2, 6, 23, 0.85);
+    --atlas-shadow-glass: 0 8px 32px -8px rgba(2, 6, 23, 0.78), inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
+  }
+
+  html.light {
+    color-scheme: light;
+    --atlas-bg: 246 248 252;
+    --atlas-surface: 255 255 255;
+    --atlas-panel: 241 245 251;
+    --atlas-elevated: 232 238 248;
+    --atlas-border: 203 213 225;
+    --atlas-border-subtle: rgba(15, 23, 42, 0.1);
+    --atlas-text: 15 23 42;
+    --atlas-muted: 71 85 105;
+    --atlas-dim: 100 116 139;
+    --atlas-shadow-panel: 0 1px 3px rgba(15, 23, 42, 0.06), 0 18px 40px -16px rgba(15, 23, 42, 0.12);
+    --atlas-shadow-glass: 0 8px 28px -10px rgba(15, 23, 42, 0.12), inset 0 1px 0 0 rgba(255, 255, 255, 0.9);
+  }
+
+  /* Hide visible scrollbars globally while preserving smooth scrolling */
+  *,
+  *::before,
+  *::after {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar,
+  .scrollbar-thin::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  body {
+    background-color: rgb(var(--atlas-bg));
+    color: rgb(var(--atlas-text));
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    overflow-x: hidden;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  }
+}
+
+.bg-atlas-grid {
+  background-image:
+    linear-gradient(to right, rgba(56, 189, 248, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+html.light .bg-atlas-grid {
+  background-image:
+    linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px);
+}
+
+.bg-atlas-mesh {
+  background-image:
+    radial-gradient(circle at 15% 15%, rgba(34, 211, 238, 0.11), transparent 36%),
+    radial-gradient(circle at 85% 20%, rgba(139, 92, 246, 0.13), transparent 40%),
+    radial-gradient(circle at 50% 90%, rgba(59, 130, 246, 0.08), transparent 45%);
+}
+
+html.light .bg-atlas-mesh {
+  background-image:
+    radial-gradient(circle at 15% 15%, rgba(14, 165, 233, 0.08), transparent 38%),
+    radial-gradient(circle at 85% 20%, rgba(99, 102, 241, 0.09), transparent 42%),
+    radial-gradient(circle at 50% 90%, rgba(59, 130, 246, 0.05), transparent 45%);
+}
+
+.atlas-glass {
+  background: linear-gradient(155deg, rgba(14, 22, 39, 0.78), rgba(8, 13, 24, 0.88));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: var(--atlas-shadow-glass);
+}
+
+html.light .atlas-glass {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.92), rgba(248, 250, 252, 0.88));
+  border: 1px solid rgba(203, 213, 225, 0.85);
+}
+
+.atlas-glass-hover {
+  transition:
+    border-color 220ms ease,
+    box-shadow 220ms ease,
+    transform 220ms ease;
+}
+
+.atlas-glass-hover:hover {
+  border-color: rgba(34, 211, 238, 0.34);
+  box-shadow:
+    0 18px 44px -14px rgba(2, 6, 23, 0.9),
+    0 0 28px -10px rgba(34, 211, 238, 0.22),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+}
+
+html.light .atlas-glass-hover:hover {
+  border-color: rgba(14, 165, 233, 0.45);
+  box-shadow:
+    0 14px 32px -12px rgba(15, 23, 42, 0.16),
+    0 0 20px -8px rgba(14, 165, 233, 0.18);
+}
+
+.atlas-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(30, 41, 59, 0.35) 25%,
+    rgba(51, 65, 85, 0.55) 50%,
+    rgba(30, 41, 59, 0.35) 75%
+  );
+  background-size: 200% 100%;
+  animation: atlas-shimmer 2s linear infinite;
+}
+
+html.light .atlas-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(226, 232, 240, 0.7) 25%,
+    rgba(241, 245, 249, 0.95) 50%,
+    rgba(226, 232, 240, 0.7) 75%
+  );
+  background-size: 200% 100%;
+}
+
+/* ============================================================================
+   Complete Light Theme Mapping across hardcoded dark surfaces & slate scales
+   ============================================================================ */
+html.light [class*='bg-[#04070D'],
+html.light [class*='bg-[#050912'],
+html.light [class*='bg-[#060A14'],
+html.light [class*='bg-[#060A15'],
+html.light [class*='bg-[#070B14'] {
+  background-color: #f8fafc !important;
+}
+
+html.light [class*='bg-[#080D18'],
+html.light [class*='bg-[#080D1A'],
+html.light [class*='bg-[#080E1C'],
+html.light [class*='bg-[#090D14'],
+html.light [class*='bg-[#090F1D'],
+html.light [class*='bg-[#090F1E'],
+html.light [class*='bg-[#0B0F17'],
+html.light [class*='bg-[#0B1222'],
+html.light [class*='bg-[#0D121C'],
+html.light [class*='bg-[#0F141F'],
+html.light [class*='bg-[#111622'] {
+  background-color: #ffffff !important;
+}
+
+html.light [class*='bg-slate-900'] {
+  background-color: #f1f5f9 !important;
+}
+
+html.light [class*='bg-slate-800']:not(.atlas-solid-cta) {
+  background-color: #e2e8f0 !important;
+}
+
+html.light [class*='border-slate-800'],
+html.light [class*='border-slate-700'] {
+  border-color: #cbd5e1 !important;
+}
+
+html.light [class*='divide-slate-800'] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #e2e8f0 !important;
+}
+
+html.light .text-white:not(.atlas-solid-cta):not(.atlas-solid-cta *),
+html.light .text-slate-50:not(.atlas-solid-cta):not(.atlas-solid-cta *),
+html.light .text-slate-100:not(.atlas-solid-cta):not(.atlas-solid-cta *) {
+  color: #0f172a !important;
+}
+
+html.light .text-slate-200:not(.atlas-solid-cta):not(.atlas-solid-cta *),
+html.light .text-slate-300:not(.atlas-solid-cta):not(.atlas-solid-cta *) {
+  color: #1e293b !important;
+}
+
+html.light .text-slate-400:not(.atlas-solid-cta):not(.atlas-solid-cta *) {
+  color: #475569 !important;
+}
+
+html.light .text-slate-500:not(.atlas-solid-cta):not(.atlas-solid-cta *),
+html.light .text-slate-600:not(.atlas-solid-cta):not(.atlas-solid-cta *) {
+  color: #64748b !important;
+}
+
+html.light .text-cyan-100,
+html.light .text-cyan-200,
+html.light .text-cyan-300,
+html.light .text-cyan-400 {
+  color: #0284c7 !important;
+}
+
+html.light .text-blue-100,
+html.light .text-blue-200,
+html.light .text-blue-300,
+html.light .text-blue-400 {
+  color: #2563eb !important;
+}
+
+html.light .text-indigo-200,
+html.light .text-indigo-300,
+html.light .text-indigo-400,
+html.light .text-violet-200,
+html.light .text-violet-300,
+html.light .text-violet-400 {
+  color: #5b21b6 !important;
+}
+
+html.light .text-emerald-200,
+html.light .text-emerald-300,
+html.light .text-emerald-400 {
+  color: #047857 !important;
+}
+
+html.light .text-amber-200,
+html.light .text-amber-300,
+html.light .text-amber-400 {
+  color: #b45309 !important;
+}
+
+html.light .text-rose-200,
+html.light .text-rose-300,
+html.light .text-rose-400,
+html.light .text-red-200,
+html.light .text-red-400 {
+  color: #be123c !important;
+}
+
+/* Light-mode syntax highlighting legibility */
+html.light .text-purple-300 {
+  color: #7e22ce !important;
+}
+html.light .text-sky-300 {
+  color: #0369a1 !important;
+}
+
+/* Preserve white text on solid gradient/action buttons */
+.atlas-solid-cta,
+.atlas-solid-cta * {
+  color: #ffffff;
+}
+
+/* Light theme React Flow polish */
+html.light .react-flow__controls button {
+  background-color: #ffffff !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
+html.light .react-flow__minimap {
+  background-color: #f8fafc !important;
+  border-color: #cbd5e1 !important;
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atlas-skeleton,
+  .animate-pulse,
+  .animate-pulse-slow {
+    animation: none !important;
+  }
+
+  .atlas-glass-hover:hover {
+    transform: none !important;
+  }
+}
