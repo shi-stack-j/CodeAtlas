@@ -1,5 +1,6 @@
 package com.codeatlas.security;
 
+import jakarta.annotation.PostConstruct;
 import jakarta.servlet.DispatcherType;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -61,9 +62,12 @@ public class SecurityConfig {
                                 "/actuator/health",
                                 "/api/v1/auth/register",
                                 "/api/v1/auth/register/verify",
+                                "/api/v1/auth/register/totp",
+                                "/api/v1/auth/register/totp/verify",
                                 "/api/v1/auth/login",
                                 "/api/v1/auth/forgot-password",
                                 "/api/v1/auth/forgot-password/verify",
+                                "/api/v1/auth/forgot-password/totp/verify",
                                 "/api/v1/auth/forgot-password/reset",
                                 "/api/v1/auth/otp/resend",
                                 "/api/v1/auth/refresh",
@@ -93,5 +97,17 @@ public class SecurityConfig {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/api/**", config);
         return source;
+    }
+
+    @PostConstruct
+    public void validateAllowedOrigins() {
+        if (allowedOrigins == null || allowedOrigins.isEmpty()) {
+            throw new IllegalStateException("CORS_ALLOWED_ORIGINS must be configured with at least one origin");
+        }
+        for (String origin : allowedOrigins) {
+            if (!origin.startsWith("http://") && !origin.startsWith("https://")) {
+                throw new IllegalStateException("CORS_ALLOWED_ORIGINS must contain valid URLs starting with http:// or https://");
+            }
+        }
     }
 }

@@ -9,10 +9,14 @@ import {
   Lock,
   Mail,
   MessageSquareCode,
+  QrCode,
+  ShieldCheck,
   Sparkles,
   User,
 } from 'lucide-react';
 import OtpVerificationStep from '../components/auth/OtpVerificationStep';
+import RecoveryCodesPanel from '../components/auth/RecoveryCodesPanel';
+import TotpSetupPanel from '../components/auth/TotpSetupPanel';
 import Button from '../components/common/Button';
 import { PageTransition } from '../components/common/MotionPrimitives';
 import { useAuth } from '../hooks/useAuth';
@@ -37,9 +41,18 @@ const WORKFLOW_PILLARS = [
 ];
 
 export default function RegisterPage() {
-  const { register, verifyRegistrationOtp, resendOtp, isAuthenticated } = useAuth();
+  const {
+    register,
+    registerTotp,
+    verifyRegistrationOtp,
+    verifyTotpRegistration,
+    activateSessionPayload,
+    resendOtp,
+    isAuthenticated,
+  } = useAuth();
   const navigate = useNavigate();
 
+  const [verificationMethod, setVerificationMethod] = useState('EMAIL_OTP');
   const [form, setForm] = useState({
     name: '',
     email: '',
@@ -54,9 +67,11 @@ export default function RegisterPage() {
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
   const [otpChallenge, setOtpChallenge] = useState(null);
+  const [totpChallenge, setTotpChallenge] = useState(null);
+  const [completedTotpSession, setCompletedTotpSession] = useState(null);
   const flowEpochRef = useRef(0);
 
-  if (isAuthenticated) {
+  if (isAuthenticated && !completedTotpSession) {
     return <Navigate to="/dashboard" replace />;
   }
 
@@ -101,16 +116,28 @@ export default function RegisterPage() {
     }
 
     const requestEpoch = ++flowEpochRef.current;
+    const payload = {
+      name: form.name.trim(),
+      email: form.email.trim(),
+      password: form.password,
+    };
+
     try {
       setSubmitting(true);
-      const challenge = await register({
-        name: form.name.trim(),
-        email: form.email.trim(),
-        password: form.password,
-      });
-      if (flowEpochRef.current !== requestEpoch) return;
-      setOtpChallenge(challenge);
-      setStatusMessage(challenge.message || 'Verification code sent to your email.');
+      if (verificationMethod === 'TOTP') {
+        const challenge = await registerTotp(payload);
+        if (flowEpochRef.current !== requestEpoch) return;
+        setTotpChallenge(challenge);
+        setStatusMessage(
+          challenge.message ||
+            'Scan the QR code with Google Authenticator and enter the 6-digit code.'
+        );
+      } else {
+        const challenge = await register(payload);
+        if (flowEpochRef.current !== requestEpoch) return;
+        setOtpChallenge(challenge);
+        setStatusMessage(challenge.message || 'Verification code sent to your email.');
+      }
     } catch (err) {
       if (flowEpochRef.current !== requestEpoch) return;
       const parsed = extractApiError(err, 'Unable to start registration.');
@@ -123,7 +150,7 @@ export default function RegisterPage() {
     }
   };
 
-  const handleVerifyOtp = async (otpCode) => {
+  const handleVerifyEmailOtp = async (otpCode) => {
     if (!otpChallenge || submitting || resending) return;
     setErrorMessage('');
     setStatusMessage('');
@@ -141,6 +168,33 @@ export default function RegisterPage() {
     } catch (err) {
       if (flowEpochRef.current !== requestEpoch) return;
       const parsed = extractApiError(err, 'Unable to verify email code.');
+      setErrorMessage(parsed.message);
+    } finally {
+      if (flowEpochRef.current === requestEpoch) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const handleVerifyTotp = async (totpCode) => {
+    if (!totpChallenge || submitting) return;
+    setErrorMessage('');
+    setStatusMessage('');
+
+    const requestEpoch = flowEpochRef.current;
+    try {
+      setSubmitting(true);
+      const result = await verifyTotpRegistration({
+        challengeId: totpChallenge.challengeId,
+        email: totpChallenge.email,
+        code: totpCode,
+      });
+      if (flowEpochRef.current !== requestEpoch) return;
+      setTotpChallenge(null);
+      setCompletedTotpSession(result);
+    } catch (err) {
+      if (flowEpochRef.current !== requestEpoch) return;
+      const parsed = extractApiError(err, 'Unable to verify authenticator code.');
       setErrorMessage(parsed.message);
     } finally {
       if (flowEpochRef.current === requestEpoch) {
@@ -178,6 +232,40 @@ export default function RegisterPage() {
       }
     }
   };
+
+  const handleBackToForm = () => {
+    flowEpochRef.current += 1;
+    setSubmitting(false);
+    setResending(false);
+    setOtpChallenge(null);
+    setTotpChallenge(null);
+    setErrorMessage('');
+    setStatusMessage('');
+  };
+
+  const stepEyebrow = completedTotpSession
+    ? 'Step 3 · Backup Recovery Codes'
+    : totpChallenge
+      ? 'Step 2 · Google Authenticator'
+      : otpChallenge
+        ? 'Step 2 · Email Verification'
+        : 'Create Account';
+
+  const stepTitle = completedTotpSession
+    ? 'Account activated'
+    : totpChallenge
+      ? 'Link Google Authenticator'
+      : otpChallenge
+        ? 'Verify your email address'
+        : 'Get started with CODEATLAS AI';
+
+  const stepSubtitle = completedTotpSession
+    ? 'Store your one-time recovery codes before entering your workspace.'
+    : totpChallenge
+      ? 'Scan the QR code and enter the 6-digit code to create your account.'
+      : otpChallenge
+        ? 'Your account will be created once you verify the 6-digit code.'
+        : 'Choose Email OTP or Google Authenticator to verify your new account.';
 
   return (
     <PageTransition className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-6xl items-center px-4 py-12 sm:px-6 lg:px-8">
@@ -219,7 +307,7 @@ export default function RegisterPage() {
           </div>
 
           <div className="mt-8 flex items-center justify-between border-t border-slate-800/80 pt-5 text-xs text-slate-400">
-            <span className="font-mono">Verified Email · BCrypt Hashed</span>
+            <span className="font-mono">Email OTP or Google Authenticator</span>
             <Link to="/docs" className="font-medium text-cyan-300 hover:text-cyan-200">
               Architecture Docs
             </Link>
@@ -231,19 +319,41 @@ export default function RegisterPage() {
           <div className="atlas-glass w-full max-w-md rounded-2xl p-7 sm:p-8">
             <div className="mb-6">
               <p className="font-mono text-[11px] uppercase tracking-widest text-violet-400">
-                {otpChallenge ? 'Step 2 · Email Verification' : 'Create Account'}
+                {stepEyebrow}
               </p>
               <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-white">
-                {otpChallenge ? 'Verify your email address' : 'Get started with CODEATLAS AI'}
+                {stepTitle}
               </h1>
-              <p className="mt-1.5 text-sm text-slate-400">
-                {otpChallenge
-                  ? 'Your account will be created once you verify the 6-digit code.'
-                  : 'Create your developer account using a permanent email address.'}
-              </p>
+              <p className="mt-1.5 text-sm text-slate-400">{stepSubtitle}</p>
             </div>
 
-            {otpChallenge ? (
+            {completedTotpSession ? (
+              <RecoveryCodesPanel
+                codes={completedTotpSession.recoveryCodes || []}
+                continueLabel="I saved my recovery codes · Go to Dashboard"
+                onContinue={() => {
+                  activateSessionPayload(completedTotpSession);
+                  setCompletedTotpSession(null);
+                  navigate('/dashboard', { replace: true });
+                }}
+              />
+            ) : totpChallenge ? (
+              <TotpSetupPanel
+                qrCodeDataUri={totpChallenge.qrCodeDataUri}
+                manualEntryKey={totpChallenge.manualEntryKey}
+                issuer={totpChallenge.issuer}
+                expiresInSeconds={totpChallenge.expiresInSeconds}
+                submitLabel="Verify & Create Account"
+                submitting={submitting}
+                errorMessage={errorMessage}
+                backLabel="Use a different method or email"
+                onVerify={handleVerifyTotp}
+                onBack={handleBackToForm}
+                onClearError={() => {
+                  if (errorMessage) setErrorMessage('');
+                }}
+              />
+            ) : otpChallenge ? (
               <OtpVerificationStep
                 challenge={otpChallenge}
                 submitLabel="Verify & Create Account"
@@ -251,16 +361,9 @@ export default function RegisterPage() {
                 resending={resending}
                 errorMessage={errorMessage}
                 statusMessage={statusMessage}
-                onVerify={handleVerifyOtp}
+                onVerify={handleVerifyEmailOtp}
                 onResend={handleResendOtp}
-                onBack={() => {
-                  flowEpochRef.current += 1;
-                  setSubmitting(false);
-                  setResending(false);
-                  setOtpChallenge(null);
-                  setErrorMessage('');
-                  setStatusMessage('');
-                }}
+                onBack={handleBackToForm}
                 onClearFeedback={() => {
                   if (errorMessage) setErrorMessage('');
                 }}
@@ -276,6 +379,47 @@ export default function RegisterPage() {
                     <span>{errorMessage}</span>
                   </div>
                 )}
+
+                <div className="mb-5">
+                  <span className="block text-xs font-medium text-slate-300">
+                    Verification method
+                  </span>
+                  <div className="mt-2 grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => {
+                        setVerificationMethod('EMAIL_OTP');
+                        setErrorMessage('');
+                      }}
+                      className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium transition-all ${
+                        verificationMethod === 'EMAIL_OTP'
+                          ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 shadow-sm'
+                          : 'border-slate-800 bg-[#04070D]/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      <Mail className="h-3.5 w-3.5" />
+                      <span>Email OTP</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => {
+                        setVerificationMethod('TOTP');
+                        setErrorMessage('');
+                      }}
+                      className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium transition-all ${
+                        verificationMethod === 'TOTP'
+                          ? 'border-violet-500/60 bg-violet-500/15 text-violet-200 shadow-sm'
+                          : 'border-slate-800 bg-[#04070D]/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                      <span>Authenticator</span>
+                    </button>
+                  </div>
+                </div>
 
                 <form onSubmit={handleSubmit} className="space-y-4" noValidate>
                   <div>
@@ -390,7 +534,17 @@ export default function RegisterPage() {
                   </div>
 
                   <Button type="submit" variant="primary" size="lg" disabled={submitting} className="w-full rounded-xl">
-                    {submitting ? 'Sending verification code...' : 'Continue with Email OTP'}
+                    {verificationMethod === 'TOTP' ? (
+                      <>
+                        <ShieldCheck className="h-4 w-4" />
+                        {submitting ? 'Generating authenticator setup...' : 'Continue with Google Authenticator'}
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="h-4 w-4" />
+                        {submitting ? 'Sending verification code...' : 'Continue with Email OTP'}
+                      </>
+                    )}
                   </Button>
                 </form>
 

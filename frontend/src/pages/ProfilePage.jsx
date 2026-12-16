@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -11,14 +11,28 @@ import {
   Lock,
   LogOut,
   Mail,
+  QrCode,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   User,
 } from 'lucide-react';
+import RecoveryCodesPanel from '../components/auth/RecoveryCodesPanel';
+import TotpSetupPanel from '../components/auth/TotpSetupPanel';
 import Badge from '../components/common/Badge';
 import Button from '../components/common/Button';
 import { PageTransition } from '../components/common/MotionPrimitives';
 import { useAuth } from '../hooks/useAuth';
-import { extractApiError } from '../services/authService';
+import {
+  activateTotpSetup,
+  beginTotpReplacement,
+  beginTotpSetup,
+  confirmTotpReplacement,
+  disableTotp,
+  extractApiError,
+  fetchTotpStatus,
+  regenerateRecoveryCodes,
+} from '../services/authService';
 
 export default function ProfilePage() {
   const { user, reloadProfile, updateProfile, changePassword, logout } = useAuth();
@@ -42,15 +56,38 @@ export default function ProfilePage() {
   const [passwordSuccess, setPasswordSuccess] = useState('');
   const [passwordFieldErrors, setPasswordFieldErrors] = useState({});
 
+  // Google Authenticator & Recovery Codes state
+  const [totpStatus, setTotpStatus] = useState({ enabled: false, remainingRecoveryCodes: 0 });
+  const [totpMode, setTotpMode] = useState('IDLE'); // IDLE | SETUP_QR | REPLACE_AUTH | REPLACE_QR | DISABLE_AUTH | REGENERATE_AUTH
+  const [totpSetupData, setTotpSetupData] = useState(null);
+  const [totpRecoveryCodes, setTotpRecoveryCodes] = useState(null);
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [totpError, setTotpError] = useState('');
+  const [totpSuccess, setTotpSuccess] = useState('');
+  const [actionPassword, setActionPassword] = useState('');
+  const [actionCode, setActionCode] = useState('');
+
+  const refreshTotpStatus = useCallback(async () => {
+    try {
+      const status = await fetchTotpStatus();
+      setTotpStatus(status);
+    } catch {
+      // Handled gracefully if profile fails to load.
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
 
     async function load() {
       try {
         setLoadingProfile(true);
-        const freshUser = await reloadProfile();
+        const [freshUser, totp] = await Promise.all([reloadProfile(), fetchTotpStatus()]);
         if (active && freshUser) {
           setName(freshUser.name);
+        }
+        if (active && totp) {
+          setTotpStatus(totp);
         }
       } catch (err) {
         if (active) {
@@ -148,6 +185,145 @@ export default function ProfilePage() {
     }
   };
 
+  const resetTotpFlow = () => {
+    setTotpMode('IDLE');
+    setTotpSetupData(null);
+    setActionPassword('');
+    setActionCode('');
+    setTotpError('');
+  };
+
+  const handleStartTotpSetup = async () => {
+    if (totpBusy) return;
+    setTotpError('');
+    setTotpSuccess('');
+    setTotpRecoveryCodes(null);
+    try {
+      setTotpBusy(true);
+      const setup = await beginTotpSetup();
+      setTotpSetupData(setup);
+      setTotpMode('SETUP_QR');
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to start Google Authenticator setup.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleActivateTotp = async (code) => {
+    if (totpBusy) return;
+    setTotpError('');
+    try {
+      setTotpBusy(true);
+      const result = await activateTotpSetup({ code });
+      setTotpSetupData(null);
+      setTotpMode('IDLE');
+      setTotpRecoveryCodes(result.recoveryCodes || []);
+      setTotpSuccess(result.message || 'Google Authenticator enabled.');
+      await refreshTotpStatus();
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to verify authenticator code.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleBeginReplace = async (event) => {
+    event.preventDefault();
+    if (totpBusy) return;
+    setTotpError('');
+    setTotpSuccess('');
+    if (!actionPassword || !actionCode.trim()) {
+      setTotpError('Enter your current password and current authenticator or recovery code.');
+      return;
+    }
+    try {
+      setTotpBusy(true);
+      const setup = await beginTotpReplacement({
+        currentPassword: actionPassword,
+        code: actionCode.trim(),
+      });
+      setActionPassword('');
+      setActionCode('');
+      setTotpSetupData(setup);
+      setTotpMode('REPLACE_QR');
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to verify current credentials.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleConfirmReplace = async (newCode) => {
+    if (totpBusy) return;
+    setTotpError('');
+    try {
+      setTotpBusy(true);
+      const result = await confirmTotpReplacement({ code: newCode });
+      setTotpSetupData(null);
+      setTotpMode('IDLE');
+      setTotpRecoveryCodes(result.recoveryCodes || []);
+      setTotpSuccess(result.message || 'Google Authenticator replaced successfully.');
+      await refreshTotpStatus();
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to verify new authenticator code.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async (event) => {
+    event.preventDefault();
+    if (totpBusy) return;
+    setTotpError('');
+    setTotpSuccess('');
+    if (!actionPassword || !actionCode.trim()) {
+      setTotpError('Enter your current password and current authenticator or recovery code.');
+      return;
+    }
+    try {
+      setTotpBusy(true);
+      const response = await disableTotp({
+        currentPassword: actionPassword,
+        code: actionCode.trim(),
+      });
+      resetTotpFlow();
+      setTotpRecoveryCodes(null);
+      setTotpSuccess(response?.message || 'Google Authenticator has been disabled.');
+      await refreshTotpStatus();
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to disable Google Authenticator.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleRegenerateCodes = async (event) => {
+    event.preventDefault();
+    if (totpBusy) return;
+    setTotpError('');
+    setTotpSuccess('');
+    if (!actionPassword || !/^\d{6}$/.test(actionCode.trim())) {
+      setTotpError('Enter your current password and a 6-digit authenticator code.');
+      return;
+    }
+    try {
+      setTotpBusy(true);
+      const response = await regenerateRecoveryCodes({
+        currentPassword: actionPassword,
+        code: actionCode.trim(),
+      });
+      resetTotpFlow();
+      setTotpRecoveryCodes(response.recoveryCodes || []);
+      setTotpSuccess(response.message || 'Recovery codes regenerated.');
+      await refreshTotpStatus();
+    } catch (err) {
+      setTotpError(extractApiError(err, 'Unable to regenerate recovery codes.').message);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
   const formattedCreatedAt = user?.createdAt
     ? new Date(user.createdAt).toLocaleDateString(undefined, {
         year: 'numeric',
@@ -164,10 +340,10 @@ export default function ProfilePage() {
             Account Settings
           </p>
           <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Developer Profile
+            Developer Profile &amp; Security
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Manage your authenticated CODEATLAS AI account details.
+            Manage your CODEATLAS AI identity, password, Google Authenticator, and backup recovery codes.
           </p>
         </div>
 
@@ -308,6 +484,234 @@ export default function ProfilePage() {
                 </Button>
               </div>
             </form>
+          </div>
+
+          {/* Authenticator Security Card */}
+          <div className="atlas-glass rounded-2xl p-6 md:col-span-12">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Authenticator Security (Google Authenticator)
+                  </h2>
+                  <Badge variant={totpStatus.enabled ? 'accent' : 'default'}>
+                    {totpStatus.enabled ? 'Enabled' : 'Disabled'}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs text-slate-400">
+                  Optional TOTP verification for password recovery alongside Email OTP. Remaining
+                  backup recovery codes:{' '}
+                  <span className="font-mono font-semibold text-slate-200">
+                    {totpStatus.enabled ? totpStatus.remainingRecoveryCodes : 0}
+                  </span>
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/25 bg-violet-500/10 px-3 py-1 font-mono text-[11px] text-violet-300">
+                <QrCode className="h-3 w-3" />
+                RFC 6238 TOTP
+              </span>
+            </div>
+
+            {totpError && (
+              <div
+                role="alert"
+                className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span>{totpError}</span>
+              </div>
+            )}
+
+            {totpSuccess && (
+              <div
+                role="status"
+                className="mt-4 flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span>{totpSuccess}</span>
+              </div>
+            )}
+
+            {totpRecoveryCodes && (
+              <div className="mt-5">
+                <RecoveryCodesPanel
+                  codes={totpRecoveryCodes}
+                  continueLabel="Done, I have saved these codes"
+                  onContinue={() => setTotpRecoveryCodes(null)}
+                />
+              </div>
+            )}
+
+            {totpMode === 'SETUP_QR' && totpSetupData && (
+              <div className="mt-5 max-w-md">
+                <TotpSetupPanel
+                  qrCodeDataUri={totpSetupData.qrCodeDataUri}
+                  manualEntryKey={totpSetupData.manualEntryKey}
+                  issuer={totpSetupData.issuer}
+                  submitLabel="Verify & Activate Authenticator"
+                  submitting={totpBusy}
+                  backLabel="Cancel setup"
+                  onVerify={handleActivateTotp}
+                  onBack={resetTotpFlow}
+                  onClearError={() => setTotpError('')}
+                />
+              </div>
+            )}
+
+            {totpMode === 'REPLACE_QR' && totpSetupData && (
+              <div className="mt-5 max-w-md">
+                <TotpSetupPanel
+                  qrCodeDataUri={totpSetupData.qrCodeDataUri}
+                  manualEntryKey={totpSetupData.manualEntryKey}
+                  issuer={totpSetupData.issuer}
+                  submitLabel="Verify & Replace Authenticator"
+                  submitting={totpBusy}
+                  backLabel="Cancel replacement (keep existing authenticator)"
+                  onVerify={handleConfirmReplace}
+                  onBack={resetTotpFlow}
+                  onClearError={() => setTotpError('')}
+                />
+              </div>
+            )}
+
+            {(totpMode === 'REPLACE_AUTH' ||
+              totpMode === 'DISABLE_AUTH' ||
+              totpMode === 'REGENERATE_AUTH') && (
+              <form
+                onSubmit={
+                  totpMode === 'REPLACE_AUTH'
+                    ? handleBeginReplace
+                    : totpMode === 'DISABLE_AUTH'
+                      ? handleDisableTotp
+                      : handleRegenerateCodes
+                }
+                className="mt-5 space-y-4 rounded-xl border border-slate-800/80 bg-[#04070D]/60 p-4"
+                noValidate
+              >
+                <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                  <ShieldAlert className="h-4 w-4 text-cyan-400" />
+                  <span>
+                    {totpMode === 'REPLACE_AUTH'
+                      ? 'Confirm your current password and current authenticator code to generate a replacement QR code'
+                      : totpMode === 'DISABLE_AUTH'
+                        ? 'Confirm your current password and authenticator or recovery code to disable Google Authenticator'
+                        : 'Confirm your current password and 6-digit authenticator code to regenerate 10 fresh backup recovery codes'}
+                  </span>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="totp-action-password" className="block text-xs font-medium text-slate-300">
+                      Current password
+                    </label>
+                    <input
+                      id="totp-action-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={actionPassword}
+                      disabled={totpBusy}
+                      onChange={(e) => {
+                        setActionPassword(e.target.value);
+                        if (totpError) setTotpError('');
+                      }}
+                      placeholder="Enter current password"
+                      className="mt-1.5 h-10 w-full rounded-lg border border-atlas-border bg-atlas-bg px-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500/60 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="totp-action-code" className="block text-xs font-medium text-slate-300">
+                      {totpMode === 'REGENERATE_AUTH'
+                        ? 'Current 6-digit authenticator code'
+                        : 'Current authenticator or recovery code'}
+                    </label>
+                    <input
+                      id="totp-action-code"
+                      type="text"
+                      autoComplete="one-time-code"
+                      value={actionCode}
+                      disabled={totpBusy}
+                      onChange={(e) => {
+                        setActionCode(e.target.value);
+                        if (totpError) setTotpError('');
+                      }}
+                      placeholder={totpMode === 'REGENERATE_AUTH' ? '000000' : '000000 or XXXX-XXXX'}
+                      className="mt-1.5 h-10 w-full rounded-lg border border-atlas-border bg-atlas-bg px-3 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500/60 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <Button type="submit" variant="primary" size="sm" disabled={totpBusy}>
+                    {totpBusy
+                      ? 'Verifying...'
+                      : totpMode === 'REPLACE_AUTH'
+                        ? 'Continue to new QR code'
+                        : totpMode === 'DISABLE_AUTH'
+                          ? 'Disable Authenticator'
+                          : 'Regenerate Recovery Codes'}
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" disabled={totpBusy} onClick={resetTotpFlow}>
+                    Cancel
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {totpMode === 'IDLE' && (
+              <div className="mt-5 flex flex-wrap gap-2.5">
+                {!totpStatus.enabled ? (
+                  <Button type="button" variant="primary" size="md" disabled={totpBusy} onClick={handleStartTotpSetup}>
+                    <QrCode className="h-4 w-4" />
+                    <span>{totpBusy ? 'Preparing QR...' : 'Set up Google Authenticator'}</span>
+                  </Button>
+                ) : (
+                  <>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={totpBusy}
+                      onClick={() => {
+                        resetTotpFlow();
+                        setTotpSuccess('');
+                        setTotpMode('REPLACE_AUTH');
+                      }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Replace Authenticator</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={totpBusy}
+                      onClick={() => {
+                        resetTotpFlow();
+                        setTotpSuccess('');
+                        setTotpMode('REGENERATE_AUTH');
+                      }}
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      <span>Regenerate Recovery Codes</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={totpBusy}
+                      onClick={() => {
+                        resetTotpFlow();
+                        setTotpSuccess('');
+                        setTotpMode('DISABLE_AUTH');
+                      }}
+                    >
+                      <span>Disable Authenticator</span>
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Change Password Card */}

@@ -1,5 +1,6 @@
 package com.codeatlas.dto;
 
+import jakarta.validation.constraints.Size;
 import java.util.UUID;
 
 /**

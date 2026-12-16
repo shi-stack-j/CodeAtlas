@@ -7,9 +7,11 @@ import {
   logoutUser,
   refreshSession,
   registerUser,
+  registerWithTotp as registerWithTotpApi,
   resendAuthOtp,
   updateCurrentUserProfile,
   verifyRegistrationOtp as verifyRegistrationOtpApi,
+  verifyTotpRegistration as verifyTotpRegistrationApi,
 } from '../services/authService';
 
 export const AuthContext = createContext(null);
@@ -87,11 +89,27 @@ export function AuthProvider({ children }) {
     return registerUser(payload);
   }, []);
 
+  const registerTotp = useCallback(async (payload) => {
+    return registerWithTotpApi(payload);
+  }, []);
+
   const verifyRegistrationOtp = useCallback(
     async ({ challengeId, email, otp }) => {
       const data = await verifyRegistrationOtpApi({ challengeId, email, otp });
       applySession(data);
       return data.user;
+    },
+    [applySession]
+  );
+
+  const verifyTotpRegistration = useCallback(async ({ challengeId, email, code }) => {
+    return verifyTotpRegistrationApi({ challengeId, email, code });
+  }, []);
+
+  const activateSessionPayload = useCallback(
+    (authPayload) => {
+      applySession(authPayload);
+      return authPayload.user;
     },
     [applySession]
   );
@@ -139,7 +157,10 @@ export function AuthProvider({ children }) {
       isInitializing,
       login,
       register,
+      registerTotp,
       verifyRegistrationOtp,
+      verifyTotpRegistration,
+      activateSessionPayload,
       resendOtp,
       logout,
       reloadProfile,
@@ -152,7 +173,10 @@ export function AuthProvider({ children }) {
       isInitializing,
       login,
       register,
+      registerTotp,
       verifyRegistrationOtp,
+      verifyTotpRegistration,
+      activateSessionPayload,
       resendOtp,
       logout,
       reloadProfile,

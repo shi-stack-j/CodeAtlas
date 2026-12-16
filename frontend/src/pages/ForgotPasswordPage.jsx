@@ -9,6 +9,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  QrCode,
   ShieldCheck,
 } from 'lucide-react';
 import OtpVerificationStep from '../components/auth/OtpVerificationStep';
@@ -20,12 +21,15 @@ import {
   requestPasswordResetOtp,
   resetPassword,
   verifyPasswordResetOtp,
+  verifyPasswordResetTotp,
 } from '../services/authService';
 
 export default function ForgotPasswordPage() {
   const { resendOtp, isAuthenticated, isInitializing } = useAuth();
 
+  const [recoveryMethod, setRecoveryMethod] = useState('EMAIL_OTP');
   const [email, setEmail] = useState('');
+  const [totpCode, setTotpCode] = useState('');
   const [otpChallenge, setOtpChallenge] = useState(null);
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -46,7 +50,7 @@ export default function ForgotPasswordPage() {
     return <Navigate to="/dashboard" replace />;
   }
 
-  const handleRequestOtp = async (event) => {
+  const handleRequestEmailOtp = async (event) => {
     event.preventDefault();
     if (submitting) return;
     setErrorMessage('');
@@ -80,7 +84,7 @@ export default function ForgotPasswordPage() {
     }
   };
 
-  const handleVerifyOtp = async (otpCode) => {
+  const handleVerifyEmailOtp = async (otpCode) => {
     if (!otpChallenge || submitting || resending) return;
     setErrorMessage('');
     setStatusMessage('');
@@ -99,6 +103,51 @@ export default function ForgotPasswordPage() {
     } catch (err) {
       if (flowEpochRef.current !== requestEpoch) return;
       const parsed = extractApiError(err, 'Unable to verify verification code.');
+      setErrorMessage(parsed.message);
+    } finally {
+      if (flowEpochRef.current === requestEpoch) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const handleVerifyTotpOrRecovery = async (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    setErrorMessage('');
+    setStatusMessage('');
+
+    const trimmedEmail = email.trim();
+    const trimmedCode = totpCode.trim();
+    const errors = {};
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      errors.email = 'Enter a valid email address.';
+    }
+    if (!trimmedCode) {
+      errors.code = 'Enter your 6-digit authenticator code or backup recovery code.';
+    }
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      return;
+    }
+
+    const requestEpoch = ++flowEpochRef.current;
+    try {
+      setSubmitting(true);
+      const result = await verifyPasswordResetTotp({
+        email: trimmedEmail,
+        code: trimmedCode,
+      });
+      if (flowEpochRef.current !== requestEpoch) return;
+      setResetToken(result.resetToken);
+      setStatusMessage(result.message || 'Authenticator verified. Set your new password.');
+    } catch (err) {
+      if (flowEpochRef.current !== requestEpoch) return;
+      const parsed = extractApiError(
+        err,
+        'Invalid verification code or authenticator is not available for this account.'
+      );
+      setFieldErrors(parsed.fieldErrors || {});
       setErrorMessage(parsed.message);
     } finally {
       if (flowEpochRef.current === requestEpoch) {
@@ -191,8 +240,10 @@ export default function ForgotPasswordPage() {
     : resetToken
       ? 'Step 3 · Set New Password'
       : otpChallenge
-        ? 'Step 2 · Email Verification'
-        : 'Step 1 · Account Recovery';
+        ? 'Step 2 · Email OTP Verification'
+        : recoveryMethod === 'TOTP'
+          ? 'Step 1 · Authenticator Verification'
+          : 'Step 1 · Account Recovery';
 
   const stepTitle = resetCompleted
     ? 'Password updated'
@@ -208,7 +259,7 @@ export default function ForgotPasswordPage() {
       ? 'Choose a strong password (8–72 characters) for your CODEATLAS AI account.'
       : otpChallenge
         ? 'Enter the 6-digit verification code sent to your inbox.'
-        : 'Enter your registered email address to receive a one-time recovery code.';
+        : 'Verify using Email OTP or your Google Authenticator / backup recovery code.';
 
   return (
     <PageTransition className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-6xl items-center justify-center px-4 py-12 sm:px-6 lg:px-8">
@@ -352,7 +403,7 @@ export default function ForgotPasswordPage() {
             resending={resending}
             errorMessage={errorMessage}
             statusMessage={statusMessage}
-            onVerify={handleVerifyOtp}
+            onVerify={handleVerifyEmailOtp}
             onResend={handleResendOtp}
             onBack={() => {
               flowEpochRef.current += 1;
@@ -368,6 +419,49 @@ export default function ForgotPasswordPage() {
           />
         ) : (
           <>
+            <div className="mb-5">
+              <span className="block text-xs font-medium text-slate-300">
+                Verification method
+              </span>
+              <div className="mt-2 grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setRecoveryMethod('EMAIL_OTP');
+                    setFieldErrors({});
+                    setErrorMessage('');
+                  }}
+                  className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium transition-all ${
+                    recoveryMethod === 'EMAIL_OTP'
+                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-[#04070D]/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  <Mail className="h-3.5 w-3.5" />
+                  <span>Email OTP</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setRecoveryMethod('TOTP');
+                    setFieldErrors({});
+                    setErrorMessage('');
+                  }}
+                  className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium transition-all ${
+                    recoveryMethod === 'TOTP'
+                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-200'
+                      : 'border-slate-800 bg-[#04070D]/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  <span>Authenticator</span>
+                </button>
+              </div>
+            </div>
+
             {errorMessage && (
               <div
                 role="alert"
@@ -378,43 +472,109 @@ export default function ForgotPasswordPage() {
               </div>
             )}
 
-            <form onSubmit={handleRequestOtp} className="space-y-4" noValidate>
-              <div>
-                <label htmlFor="forgot-email" className="block text-xs font-medium text-slate-300">
-                  Registered email address
-                </label>
-                <div className="relative mt-1.5">
-                  <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <input
-                    id="forgot-email"
-                    type="email"
-                    autoComplete="email"
-                    value={email}
-                    disabled={submitting}
-                    onChange={(e) => {
-                      setEmail(e.target.value);
-                      if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
-                      if (errorMessage) setErrorMessage('');
-                    }}
-                    placeholder="you@company.com"
-                    className="h-11 w-full rounded-xl border border-slate-800 bg-[#04070D]/80 pl-10 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none disabled:opacity-60"
-                  />
+            {recoveryMethod === 'TOTP' ? (
+              <form onSubmit={handleVerifyTotpOrRecovery} className="space-y-4" noValidate>
+                <div>
+                  <label htmlFor="forgot-totp-email" className="block text-xs font-medium text-slate-300">
+                    Registered email address
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      id="forgot-totp-email"
+                      type="email"
+                      autoComplete="email"
+                      value={email}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+                        if (errorMessage) setErrorMessage('');
+                      }}
+                      placeholder="you@company.com"
+                      className="h-11 w-full rounded-xl border border-slate-800 bg-[#04070D]/80 pl-10 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                  {fieldErrors.email && (
+                    <p className="mt-1 text-xs text-rose-400">{fieldErrors.email}</p>
+                  )}
                 </div>
-                {fieldErrors.email && (
-                  <p className="mt-1 text-xs text-rose-400">{fieldErrors.email}</p>
-                )}
-              </div>
 
-              <Button
-                type="submit"
-                variant="primary"
-                size="lg"
-                disabled={submitting}
-                className="w-full rounded-xl"
-              >
-                {submitting ? 'Sending verification code...' : 'Send recovery code'}
-              </Button>
-            </form>
+                <div>
+                  <label htmlFor="forgot-totp-code" className="block text-xs font-medium text-slate-300">
+                    6-digit Authenticator code or Backup Recovery code
+                  </label>
+                  <div className="relative mt-1.5">
+                    <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      id="forgot-totp-code"
+                      type="text"
+                      autoComplete="one-time-code"
+                      value={totpCode}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        setTotpCode(e.target.value);
+                        if (fieldErrors.code) setFieldErrors((p) => ({ ...p, code: undefined }));
+                        if (errorMessage) setErrorMessage('');
+                      }}
+                      placeholder="000000 or XXXX-XXXX"
+                      className="h-11 w-full rounded-xl border border-slate-800 bg-[#04070D]/80 pl-10 pr-3 font-mono text-sm tracking-wider text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                  {fieldErrors.code && (
+                    <p className="mt-1 text-xs text-rose-400">{fieldErrors.code}</p>
+                  )}
+                </div>
+
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="lg"
+                  disabled={submitting}
+                  className="w-full rounded-xl"
+                >
+                  {submitting ? 'Verifying authenticator...' : 'Verify & Continue'}
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleRequestEmailOtp} className="space-y-4" noValidate>
+                <div>
+                  <label htmlFor="forgot-email" className="block text-xs font-medium text-slate-300">
+                    Registered email address
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      id="forgot-email"
+                      type="email"
+                      autoComplete="email"
+                      value={email}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+                        if (errorMessage) setErrorMessage('');
+                      }}
+                      placeholder="you@company.com"
+                      className="h-11 w-full rounded-xl border border-slate-800 bg-[#04070D]/80 pl-10 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                  {fieldErrors.email && (
+                    <p className="mt-1 text-xs text-rose-400">{fieldErrors.email}</p>
+                  )}
+                </div>
+
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="lg"
+                  disabled={submitting}
+                  className="w-full rounded-xl"
+                >
+                  {submitting ? 'Sending verification code...' : 'Send recovery code'}
+                </Button>
+              </form>
+            )}
 
             <div className="mt-6 text-center">
               <Link

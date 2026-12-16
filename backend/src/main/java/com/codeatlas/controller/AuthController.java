@@ -2,6 +2,7 @@ package com.codeatlas.controller;
 
 import com.codeatlas.dto.AuthResponse;
 import com.codeatlas.dto.ForgotPasswordRequest;
+import com.codeatlas.dto.ForgotPasswordTotpVerifyRequest;
 import com.codeatlas.dto.LoginRequest;
 import com.codeatlas.dto.MessageResponse;
 import com.codeatlas.dto.OtpChallengeResponse;
@@ -9,7 +10,10 @@ import com.codeatlas.dto.PasswordResetVerificationResponse;
 import com.codeatlas.dto.RegisterRequest;
 import com.codeatlas.dto.ResendOtpRequest;
 import com.codeatlas.dto.ResetPasswordRequest;
+import com.codeatlas.dto.TotpRegistrationAuthResponse;
+import com.codeatlas.dto.TotpRegistrationChallengeResponse;
 import com.codeatlas.dto.VerifyOtpRequest;
+import com.codeatlas.dto.VerifyTotpRegistrationRequest;
 import com.codeatlas.exception.UnauthorizedException;
 import com.codeatlas.service.AuthService;
 import com.codeatlas.service.RefreshCookieService;
@@ -25,8 +29,8 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
 /**
- * Exposes OTP-verified registration, password-based login, OTP password recovery,
- * OTP resend, refresh-token rotation, and logout endpoints.
+ * Exposes Email OTP and Google Authenticator registration, password-based login,
+ * dual-method password recovery, OTP resend, refresh-token rotation, and logout endpoints.
  */
 @RestController
 @RequestMapping("/api/v1/auth")
@@ -68,6 +72,30 @@ public class AuthController {
                 .body(session.authResponse());
     }
 
+    @PostMapping("/register/totp")
+    public ResponseEntity<TotpRegistrationChallengeResponse> registerWithTotp(
+            @Valid @RequestBody RegisterRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        TotpRegistrationChallengeResponse challenge =
+                authService.requestTotpRegistration(request, extractClientIp(httpRequest));
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(challenge);
+    }
+
+    @PostMapping("/register/totp/verify")
+    public ResponseEntity<TotpRegistrationAuthResponse> verifyTotpRegistration(
+            @Valid @RequestBody VerifyTotpRegistrationRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        AuthService.TotpRegistrationSession session =
+                authService.verifyTotpRegistration(request, extractClientIp(httpRequest));
+        ResponseCookie cookie = refreshCookieService.createRefreshCookie(session.rawRefreshToken());
+
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .header(HttpHeaders.SET_COOKIE, cookie.toString())
+                .body(session.authResponse());
+    }
+
     @PostMapping("/login")
     public ResponseEntity<AuthResponse> login(@Valid @RequestBody LoginRequest request) {
         AuthService.TokenSession session = authService.login(request);
@@ -94,6 +122,16 @@ public class AuthController {
     ) {
         PasswordResetVerificationResponse response =
                 authService.verifyPasswordResetOtp(request, extractClientIp(httpRequest));
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/forgot-password/totp/verify")
+    public ResponseEntity<PasswordResetVerificationResponse> verifyForgotPasswordTotp(
+            @Valid @RequestBody ForgotPasswordTotpVerifyRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        PasswordResetVerificationResponse response =
+                authService.verifyPasswordResetTotp(request, extractClientIp(httpRequest));
         return ResponseEntity.ok(response);
     }
 

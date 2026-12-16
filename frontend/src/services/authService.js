@@ -18,6 +18,24 @@ export async function verifyRegistrationOtp({ challengeId, email, otp }) {
   return response.data;
 }
 
+export async function registerWithTotp({ name, email, password }) {
+  const response = await apiClient.post(
+    '/api/v1/auth/register/totp',
+    { name, email, password },
+    { _skipAuth: true, _skipAuthRefresh: true }
+  );
+  return response.data;
+}
+
+export async function verifyTotpRegistration({ challengeId, email, code }) {
+  const response = await apiClient.post(
+    '/api/v1/auth/register/totp/verify',
+    { challengeId, email, code },
+    { _skipAuth: true, _skipAuthRefresh: true }
+  );
+  return response.data;
+}
+
 export async function loginUser({ email, password }) {
   const response = await apiClient.post(
     '/api/v1/auth/login',
@@ -40,6 +58,15 @@ export async function verifyPasswordResetOtp({ challengeId, email, otp }) {
   const response = await apiClient.post(
     '/api/v1/auth/forgot-password/verify',
     { challengeId, email, otp },
+    { _skipAuth: true, _skipAuthRefresh: true }
+  );
+  return response.data;
+}
+
+export async function verifyPasswordResetTotp({ email, code }) {
+  const response = await apiClient.post(
+    '/api/v1/auth/forgot-password/totp/verify',
+    { email, code },
     { _skipAuth: true, _skipAuthRefresh: true }
   );
   return response.data;
@@ -100,6 +127,50 @@ export async function changeCurrentUserPassword({
     currentPassword,
     newPassword,
     confirmNewPassword,
+  });
+  return response.data;
+}
+
+export async function fetchTotpStatus() {
+  const response = await apiClient.get('/api/v1/users/me/totp');
+  return response.data;
+}
+
+export async function beginTotpSetup() {
+  const response = await apiClient.post('/api/v1/users/me/totp/setup', {});
+  return response.data;
+}
+
+export async function activateTotpSetup({ code }) {
+  const response = await apiClient.post('/api/v1/users/me/totp/activate', { code });
+  return response.data;
+}
+
+export async function beginTotpReplacement({ currentPassword, code }) {
+  const response = await apiClient.post('/api/v1/users/me/totp/replace/setup', {
+    currentPassword,
+    code,
+  });
+  return response.data;
+}
+
+export async function confirmTotpReplacement({ code }) {
+  const response = await apiClient.post('/api/v1/users/me/totp/replace/confirm', { code });
+  return response.data;
+}
+
+export async function disableTotp({ currentPassword, code }) {
+  const response = await apiClient.post('/api/v1/users/me/totp/disable', {
+    currentPassword,
+    code,
+  });
+  return response.data;
+}
+
+export async function regenerateRecoveryCodes({ currentPassword, code }) {
+  const response = await apiClient.post('/api/v1/users/me/totp/recovery-codes/regenerate', {
+    currentPassword,
+    code,
   });
   return response.data;
 }

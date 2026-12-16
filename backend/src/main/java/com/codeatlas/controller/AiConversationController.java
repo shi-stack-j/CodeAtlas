@@ -67,7 +67,7 @@ public class AiConversationController {
     public ResponseEntity<AiConversationResponse> updateRepositoryContext(
             Authentication authentication,
             @PathVariable UUID id,
-            @RequestBody(required = false) UpdateRepositoryContextRequest request
+            @Valid @RequestBody(required = false) UpdateRepositoryContextRequest request
     ) {
         UUID userId = extractUserId(authentication);
         return ResponseEntity.ok(conversationService.updateConversationRepositoryContext(userId, id, request));
