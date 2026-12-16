@@ -30,3 +30,9 @@ yarn-debug.log*
 yarn-error.log*
 *.tmp
 *.bak
+.agents/
+*.pdf
+generate_pdf.py
+SECURITY_AUDIT_REPORT.md
+SECOND_PASS_SECURITY_REPORT.md
+
