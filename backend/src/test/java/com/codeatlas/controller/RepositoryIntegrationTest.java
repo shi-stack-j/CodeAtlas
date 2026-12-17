@@ -22,6 +22,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -38,10 +39,13 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -51,6 +55,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
+@ActiveProfiles("test")
 @AutoConfigureMockMvc
 class RepositoryIntegrationTest {
 
@@ -168,18 +173,23 @@ class RepositoryIntegrationTest {
 
         assertThat(treeStarted.await(3, TimeUnit.SECONDS)).isTrue();
 
-        // Duplicate connection while still PROCESSING must be rejected
+        // Retrying while still PROCESSING returns the existing repository status without creating duplicates
         mockMvc.perform(post("/api/v1/repositories")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"https://github.com/spring-projects/spring-petclinic\"}"))
-                .andExpect(status().isConflict());
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.id").value(repoId))
+                .andExpect(jsonPath("$.status").value("PROCESSING"));
+
+        assertThat(codeRepositoryRepository.count()).isEqualTo(1);
 
         // Let slow ingestion complete
         allowTreeFinish.countDown();
 
         JsonNode completed = awaitRepositoryStatus(token, repoId, "CONNECTED");
         assertThat(completed.get("fileCount").asInt()).isEqualTo(3);
+        verify(gitHubClient, times(1)).fetchRecursiveTree("spring-projects", "spring-petclinic", "main");
 
         // Duplicate connection after CONNECTED must also be rejected
         mockMvc.perform(post("/api/v1/repositories")
@@ -374,6 +384,138 @@ class RepositoryIntegrationTest {
 
         assertThat(codeRepositoryRepository.count()).isZero();
         assertThat(repositoryFileRepository.count()).isZero();
+    }
+
+    @Test
+    void allFilesDownloadFailureMarksRepositoryFailedInsteadOfZeroFileConnected() throws Exception {
+        String token = registerAndLogin("AllFail User", "allfail@example.com", "StrongPassword123");
+
+        when(gitHubClient.fetchRepositoryMetadata("acme", "unreachable-raw"))
+                .thenReturn(new GitHubRepositoryMetadata(
+                        801L, "unreachable-raw", "acme/unreachable-raw", "acme", "Test repo",
+                        "https://github.com/acme/unreachable-raw", "main", "Java",
+                        1, 0, false, "public", Instant.now()
+                ));
+        when(gitHubClient.fetchRecursiveTree("acme", "unreachable-raw", "main"))
+                .thenReturn(List.of(
+                        new GitHubTreeEntry("pom.xml", "blob", "s1", 500),
+                        new GitHubTreeEntry("src/Main.java", "blob", "s2", 400)
+                ));
+        when(gitHubClient.fetchFileContent(eq("acme"), eq("unreachable-raw"), eq("main"), anyString()))
+                .thenReturn(null);
+
+        MvcResult connectResult = mockMvc.perform(post("/api/v1/repositories")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://github.com/acme/unreachable-raw\"}"))
+                .andExpect(status().isAccepted())
+                .andReturn();
+
+        String repoId = objectMapper.readTree(connectResult.getResponse().getContentAsString()).get("id").asText();
+        JsonNode failed = awaitRepositoryStatus(token, repoId, "FAILED");
+        assertThat(failed.get("fileCount").asInt()).isZero();
+        assertThat(failed.get("syncError").asText()).contains("none could be downloaded");
+    }
+
+    @Test
+    void partialDownloadFailurePersistsSucceededFilesAndRetryAfterFailureRecovers() throws Exception {
+        String token = registerAndLogin("Partial User", "partial@example.com", "StrongPassword123");
+
+        when(gitHubClient.fetchRepositoryMetadata("acme", "flaky-repo"))
+                .thenReturn(new GitHubRepositoryMetadata(
+                        802L, "flaky-repo", "acme/flaky-repo", "acme", "Flaky repo",
+                        "https://github.com/acme/flaky-repo", "main", "Java",
+                        3, 1, false, "public", Instant.now()
+                ));
+
+        // First attempt: tree call fails -> repository transitions to FAILED
+        when(gitHubClient.fetchRecursiveTree("acme", "flaky-repo", "main"))
+                .thenThrow(new ExternalServiceException(HttpStatus.GATEWAY_TIMEOUT, "Timed out retrieving tree"));
+
+        MvcResult initialConnect = mockMvc.perform(post("/api/v1/repositories")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://github.com/acme/flaky-repo\"}"))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        String repoId = objectMapper.readTree(initialConnect.getResponse().getContentAsString()).get("id").asText();
+        awaitRepositoryStatus(token, repoId, "FAILED");
+
+        // Retry same repository: now tree succeeds and 2 of 3 files download
+        reset(gitHubClient);
+        when(gitHubClient.fetchRepositoryMetadata("acme", "flaky-repo"))
+                .thenReturn(new GitHubRepositoryMetadata(
+                        802L, "flaky-repo", "acme/flaky-repo", "acme", "Flaky repo",
+                        "https://github.com/acme/flaky-repo", "main", "Java",
+                        3, 1, false, "public", Instant.now()
+                ));
+        when(gitHubClient.fetchRecursiveTree("acme", "flaky-repo", "main"))
+                .thenReturn(List.of(
+                        new GitHubTreeEntry("pom.xml", "blob", "s1", 300),
+                        new GitHubTreeEntry("src/App.java", "blob", "s2", 400),
+                        new GitHubTreeEntry("README.md", "blob", "s3", 200)
+                ));
+        when(gitHubClient.fetchFileContent("acme", "flaky-repo", "main", "pom.xml"))
+                .thenReturn("<project/>");
+        when(gitHubClient.fetchFileContent("acme", "flaky-repo", "main", "src/App.java"))
+                .thenReturn("public class App {}");
+        when(gitHubClient.fetchFileContent("acme", "flaky-repo", "main", "README.md"))
+                .thenReturn(null);
+
+        mockMvc.perform(post("/api/v1/repositories")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://github.com/acme/flaky-repo\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.id").value(repoId))
+                .andExpect(jsonPath("$.status").value("PROCESSING"));
+
+        JsonNode recovered = awaitRepositoryStatus(token, repoId, "CONNECTED");
+        assertThat(recovered.get("fileCount").asInt()).isEqualTo(2);
+        assertThat(codeRepositoryRepository.count()).isEqualTo(1);
+    }
+
+    @Test
+    void staleProcessingRepositoryIsResetAndArchiveFastPathSkipsRawPerFileRequests() throws Exception {
+        String token = registerAndLogin("Archive User", "archive@example.com", "StrongPassword123");
+
+        stubPublicPetclinicRepo();
+        when(gitHubClient.fetchRepositoryFilesArchive(
+                eq("spring-projects"), eq("spring-petclinic"), eq("main"), anySet()))
+                .thenReturn(java.util.Optional.of(java.util.Map.of(
+                        "pom.xml", "<project><artifactId>spring-petclinic</artifactId></project>",
+                        "src/main/java/PetClinicApplication.java", "public class PetClinicApplication {}",
+                        "README.md", "# Spring PetClinic"
+                )));
+
+        MvcResult first = mockMvc.perform(post("/api/v1/repositories")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://github.com/spring-projects/spring-petclinic\"}"))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        String repoId = objectMapper.readTree(first.getResponse().getContentAsString()).get("id").asText();
+
+        JsonNode completed = awaitRepositoryStatus(token, repoId, "CONNECTED");
+        assertThat(completed.get("fileCount").asInt()).isEqualTo(3);
+        verify(gitHubClient, never()).fetchFileContent(anyString(), anyString(), anyString(), anyString());
+
+        // Simulate a stale orphaned PROCESSING state (older than 3 minutes with no active worker)
+        var entity = codeRepositoryRepository.findById(UUID.fromString(repoId)).orElseThrow();
+        entity.setStatus(com.codeatlas.entity.RepositoryStatus.PROCESSING);
+        entity.setFileCount(0);
+        entity.setLastSynchronizedAt(Instant.now().minusSeconds(300));
+        codeRepositoryRepository.saveAndFlush(entity);
+
+        mockMvc.perform(post("/api/v1/repositories")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://github.com/spring-projects/spring-petclinic\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.id").value(repoId));
+
+        JsonNode recovered = awaitRepositoryStatus(token, repoId, "CONNECTED");
+        assertThat(recovered.get("fileCount").asInt()).isEqualTo(3);
     }
 
     private JsonNode awaitRepositoryStatus(String token, String repoId, String expectedStatus) throws Exception {

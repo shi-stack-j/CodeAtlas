@@ -5,7 +5,7 @@ import { connectRepository } from '../../services/repositoryService';
 import { extractApiError } from '../../services/authService';
 import { isValidGitHubRepoUrl } from '../../utils/formatters';
 
-export default function ConnectRepositoryForm({ onConnected, initialUrl = '' }) {
+export default function ConnectRepositoryForm({ onConnected, onReconcileTimeout, initialUrl = '' }) {
   const [url, setUrl] = useState(initialUrl);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -19,6 +19,7 @@ export default function ConnectRepositoryForm({ onConnected, initialUrl = '' }) 
 
   const handleSubmit = async (event) => {
     event.preventDefault();
+    if (submitting) return;
     setErrorMessage('');
     setSuccessMessage('');
 
@@ -41,7 +42,7 @@ export default function ConnectRepositoryForm({ onConnected, initialUrl = '' }) 
       setUrl('');
       if (created.status === 'PROCESSING') {
         setSuccessMessage(
-          `Connection started for ${created.fullName}. Indexing source files in the background...`
+          `Connection active for ${created.fullName}. Indexing source files in the background...`
         );
       } else {
         setSuccessMessage(
@@ -52,6 +53,26 @@ export default function ConnectRepositoryForm({ onConnected, initialUrl = '' }) 
         onConnected(created);
       }
     } catch (err) {
+      if (err?.code === 'ECONNABORTED' && onReconcileTimeout) {
+        const reconciled = await onReconcileTimeout(trimmed);
+        if (reconciled) {
+          setUrl('');
+          if (reconciled.status === 'PROCESSING') {
+            setSuccessMessage(
+              `Connection started for ${reconciled.fullName}. Indexing source files in the background...`
+            );
+          } else if (reconciled.status === 'CONNECTED') {
+            setSuccessMessage(
+              `Connected ${reconciled.fullName} (${reconciled.fileCount} source files indexed).`
+            );
+          } else {
+            setErrorMessage(
+              `${reconciled.fullName} failed to sync: ${reconciled.syncError || 'Unexpected ingestion error.'}`
+            );
+          }
+          return;
+        }
+      }
       const parsed = extractApiError(err, 'Unable to connect GitHub repository.');
       setErrorMessage(parsed.message);
     } finally {

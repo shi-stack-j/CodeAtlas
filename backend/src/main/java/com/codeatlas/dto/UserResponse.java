@@ -1,5 +1,6 @@
 package com.codeatlas.dto;
 
+import com.codeatlas.entity.Role;
 import com.codeatlas.entity.User;
 
 import java.time.Instant;
@@ -17,6 +18,18 @@ public record UserResponse(
         Instant createdAt,
         Instant updatedAt
 ) {
+    public UserResponse(
+            UUID id,
+            String name,
+            String email,
+            Role role,
+            boolean enabled,
+            Instant createdAt,
+            Instant updatedAt
+    ) {
+        this(id, name, email, role != null ? role.name() : Role.USER.name(), enabled, createdAt, updatedAt);
+    }
+
     public static UserResponse from(User user) {
         return new UserResponse(
                 user.getId(),

@@ -87,6 +87,18 @@ public final class GitHubIngestionPolicy {
             "dockerfile", "makefile", "jenkinsfile", "readme", "procfile"
     );
 
+    private static final Set<String> EXCLUDED_GENERATED_FILENAMES = Set.of(
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "composer.lock",
+            "cargo.lock",
+            "poetry.lock",
+            "pipfile.lock",
+            "gemfile.lock"
+    );
+
     private GitHubIngestionPolicy() {
     }
 
@@ -111,6 +123,9 @@ public final class GitHubIngestionPolicy {
         }
 
         String lowerName = fileName.toLowerCase(Locale.ROOT);
+        if (EXCLUDED_GENERATED_FILENAMES.contains(lowerName)) {
+            return false;
+        }
         if (SUPPORTED_SPECIAL_FILENAMES.contains(lowerName)) {
             return true;
         }

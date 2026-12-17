@@ -1,7 +1,6 @@
 package com.codeatlas.security;
 
-import com.codeatlas.entity.User;
-import com.codeatlas.repository.UserRepository;
+import com.codeatlas.cache.AuthPrincipalCache;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -27,11 +26,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JwtService jwtService;
-    private final UserRepository userRepository;
+    private final AuthPrincipalCache authPrincipalCache;
 
-    public JwtAuthenticationFilter(JwtService jwtService, UserRepository userRepository) {
+    public JwtAuthenticationFilter(JwtService jwtService, AuthPrincipalCache authPrincipalCache) {
         this.jwtService = jwtService;
-        this.userRepository = userRepository;
+        this.authPrincipalCache = authPrincipalCache;
     }
 
     @Override
@@ -54,17 +53,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         if (jwtService.isTokenValid(token)) {
             UUID userId = jwtService.extractUserId(token);
-            User user = userRepository.findById(userId).orElse(null);
-
-            if (user != null && user.isEnabled()) {
+            authPrincipalCache.resolveActivePrincipal(userId).ifPresent(principal -> {
                 UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
-                        user.getId(),
+                        principal.id(),
                         null,
-                        List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name()))
+                        List.of(new SimpleGrantedAuthority("ROLE_" + principal.role().name()))
                 );
                 authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
                 SecurityContextHolder.getContext().setAuthentication(authentication);
-            }
+            });
         }
 
         filterChain.doFilter(request, response);

@@ -1,5 +1,6 @@
 package com.codeatlas.repository;
 
+import com.codeatlas.dto.CodeSymbolResponse;
 import com.codeatlas.entity.CodeSymbol;
 import com.codeatlas.entity.SymbolType;
 import org.springframework.data.domain.Page;
@@ -52,18 +53,55 @@ public interface CodeSymbolRepository extends JpaRepository<CodeSymbol, UUID> {
             Pageable pageable
     );
 
-    @Query("""
-            SELECT s FROM CodeSymbol s
+    @Query(value = """
+            SELECT new com.codeatlas.dto.CodeSymbolResponse(
+                s.id,
+                fa.id,
+                fa.filePath,
+                s.symbolName,
+                s.qualifiedName,
+                s.symbolType,
+                s.modifiers,
+                s.returnOrFieldType,
+                s.parametersSummary,
+                s.parentSymbolId,
+                s.parentSymbolName,
+                s.annotations,
+                s.springAnnotations,
+                s.startLine,
+                s.endLine
+            )
+            FROM CodeSymbol s
+            JOIN s.fileAnalysis fa
             WHERE s.analysisRun.id = :analysisRunId
               AND (:symbolType IS NULL OR s.symbolType = :symbolType)
               AND (:query IS NULL OR LOWER(s.symbolName) LIKE LOWER(CONCAT('%', :query, '%'))
                    OR LOWER(COALESCE(s.qualifiedName, '')) LIKE LOWER(CONCAT('%', :query, '%')))
-            ORDER BY s.fileAnalysis.filePath ASC, s.startLine ASC, s.symbolName ASC
+            ORDER BY fa.filePath ASC, s.startLine ASC, s.symbolName ASC
+            """,
+            countQuery = """
+            SELECT COUNT(s.id)
+            FROM CodeSymbol s
+            WHERE s.analysisRun.id = :analysisRunId
+              AND (:symbolType IS NULL OR s.symbolType = :symbolType)
+              AND (:query IS NULL OR LOWER(s.symbolName) LIKE LOWER(CONCAT('%', :query, '%'))
+                   OR LOWER(COALESCE(s.qualifiedName, '')) LIKE LOWER(CONCAT('%', :query, '%')))
             """)
-    Page<CodeSymbol> searchSymbols(
+    Page<CodeSymbolResponse> searchSymbols(
             @Param("analysisRunId") UUID analysisRunId,
             @Param("symbolType") SymbolType symbolType,
             @Param("query") String query,
+            Pageable pageable
+    );
+
+    @Query("""
+            SELECT s FROM CodeSymbol s
+            JOIN FETCH s.fileAnalysis fa
+            WHERE s.analysisRun.id = :analysisRunId
+            ORDER BY fa.filePath ASC, s.startLine ASC, s.symbolName ASC
+            """)
+    List<CodeSymbol> findSymbolsForDocumentation(
+            @Param("analysisRunId") UUID analysisRunId,
             Pageable pageable
     );
 }

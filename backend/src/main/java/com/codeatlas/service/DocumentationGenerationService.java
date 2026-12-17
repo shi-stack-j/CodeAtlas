@@ -175,9 +175,14 @@ public class DocumentationGenerationService {
     ) {
         String serializedCitations = serializeCitations(citations);
         RepositoryDocumentResponse saved = transactionTemplate.execute(status -> {
-            CodeRepository repository = requireOwnedRepository(userId, repositoryId);
-            User user = userRepository.findById(userId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Authenticated user not found"));
+            if (!codeRepositoryRepository.existsByIdAndUserId(repositoryId, userId)) {
+                throw new ResourceNotFoundException("Repository not found");
+            }
+            if (!userRepository.existsById(userId)) {
+                throw new ResourceNotFoundException("Authenticated user not found");
+            }
+            CodeRepository repository = codeRepositoryRepository.getReferenceById(repositoryId);
+            User user = userRepository.getReferenceById(userId);
 
             RepositoryDocument doc = documentRepository
                     .findByRepositoryIdAndUserIdAndCategory(repositoryId, userId, category)

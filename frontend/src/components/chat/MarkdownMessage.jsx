@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 function renderInlineMarkdown(text) {
@@ -216,7 +216,7 @@ function renderProseBlock(block, keyPrefix) {
 /**
  * Renders assistant and user chat markdown with fenced code blocks and inline formatting.
  */
-export default function MarkdownMessage({ content, isStreaming = false }) {
+const MarkdownMessage = memo(function MarkdownMessage({ content, isStreaming = false }) {
   if (!content) {
     return isStreaming ? (
       <span className="inline-block h-4 w-2 animate-pulse rounded-sm bg-indigo-400" />
@@ -276,4 +276,6 @@ export default function MarkdownMessage({ content, isStreaming = false }) {
       )}
     </div>
   );
-}
+});
+
+export default MarkdownMessage;

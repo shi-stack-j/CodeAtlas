@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -73,18 +73,35 @@ export default function RepositoryAnalysisPanel({
       analysis.status === 'COMPLETED_WITH_ERRORS' ||
       analysis.status === 'FAILED');
 
+  const filesAbortRef = useRef(null);
+  const symbolsAbortRef = useRef(null);
+  const relsAbortRef = useRef(null);
+
   const loadFiles = useCallback(
     async (page = 0) => {
       if (!analysis?.id) return;
+      filesAbortRef.current?.abort();
+      const controller = new AbortController();
+      filesAbortRef.current = controller;
       try {
         setLoadingFiles(true);
         setTabError('');
-        const data = await listAnalyzedJavaFiles(repositoryId, analysis.id, { page, size: 25 });
-        setFilesPage(data);
+        const data = await listAnalyzedJavaFiles(repositoryId, analysis.id, {
+          page,
+          size: 25,
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setFilesPage(data);
+        }
       } catch (err) {
-        setTabError(extractApiError(err, 'Unable to load analyzed Java files.').message);
+        if (!controller.signal.aborted && err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+          setTabError(extractApiError(err, 'Unable to load analyzed Java files.').message);
+        }
       } finally {
-        setLoadingFiles(false);
+        if (!controller.signal.aborted) {
+          setLoadingFiles(false);
+        }
       }
     },
     [repositoryId, analysis?.id]
@@ -93,6 +110,9 @@ export default function RepositoryAnalysisPanel({
   const loadSymbols = useCallback(
     async (page = 0) => {
       if (!analysis?.id) return;
+      symbolsAbortRef.current?.abort();
+      const controller = new AbortController();
+      symbolsAbortRef.current = controller;
       try {
         setLoadingSymbols(true);
         setTabError('');
@@ -101,12 +121,19 @@ export default function RepositoryAnalysisPanel({
           query: symbolQuery.trim(),
           page,
           size: 30,
+          signal: controller.signal,
         });
-        setSymbolsPage(data);
+        if (!controller.signal.aborted) {
+          setSymbolsPage(data);
+        }
       } catch (err) {
-        setTabError(extractApiError(err, 'Unable to load extracted symbols.').message);
+        if (!controller.signal.aborted && err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+          setTabError(extractApiError(err, 'Unable to load extracted symbols.').message);
+        }
       } finally {
-        setLoadingSymbols(false);
+        if (!controller.signal.aborted) {
+          setLoadingSymbols(false);
+        }
       }
     },
     [repositoryId, analysis?.id, symbolTypeFilter, symbolQuery]
@@ -115,26 +142,54 @@ export default function RepositoryAnalysisPanel({
   const loadRelationships = useCallback(
     async (page = 0) => {
       if (!analysis?.id) return;
+      relsAbortRef.current?.abort();
+      const controller = new AbortController();
+      relsAbortRef.current = controller;
       try {
         setLoadingRelationships(true);
         setTabError('');
-        const data = await listCodeRelationships(repositoryId, analysis.id, { page, size: 30 });
-        setRelationshipsPage(data);
+        const data = await listCodeRelationships(repositoryId, analysis.id, {
+          page,
+          size: 30,
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setRelationshipsPage(data);
+        }
       } catch (err) {
-        setTabError(extractApiError(err, 'Unable to load code relationships.').message);
+        if (!controller.signal.aborted && err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+          setTabError(extractApiError(err, 'Unable to load code relationships.').message);
+        }
       } finally {
-        setLoadingRelationships(false);
+        if (!controller.signal.aborted) {
+          setLoadingRelationships(false);
+        }
       }
     },
     [repositoryId, analysis?.id]
   );
 
   useEffect(() => {
-    if (!hasResults) return;
-    if (subTab === 'files') loadFiles(0);
-    if (subTab === 'symbols') loadSymbols(0);
-    if (subTab === 'relationships') loadRelationships(0);
-  }, [hasResults, subTab, loadFiles, loadSymbols, loadRelationships]);
+    if (!hasResults) return undefined;
+    if (subTab === 'files') {
+      loadFiles(0);
+      return () => filesAbortRef.current?.abort();
+    }
+    if (subTab === 'symbols') {
+      const timer = setTimeout(() => {
+        loadSymbols(0);
+      }, symbolQuery ? 220 : 0);
+      return () => {
+        clearTimeout(timer);
+        symbolsAbortRef.current?.abort();
+      };
+    }
+    if (subTab === 'relationships') {
+      loadRelationships(0);
+      return () => relsAbortRef.current?.abort();
+    }
+    return undefined;
+  }, [hasResults, subTab, symbolQuery, loadFiles, loadSymbols, loadRelationships]);
 
   if (loadingAnalysis) {
     return (

@@ -1,0 +1,10 @@
+CREATE INDEX idx_repositories_user_created ON repositories (user_id, created_at);
+CREATE INDEX idx_repository_files_repo_ext ON repository_files (repository_id, file_extension);
+CREATE INDEX idx_analysis_runs_repo_status_started ON analysis_runs (repository_id, status, started_at);
+CREATE INDEX idx_analyzed_files_run_path ON analyzed_java_files (analysis_run_id, file_path);
+CREATE INDEX idx_code_symbols_run_name_line ON code_symbols (analysis_run_id, symbol_name, start_line);
+CREATE INDEX idx_code_symbols_run_type_file ON code_symbols (analysis_run_id, symbol_type, file_analysis_id, start_line);
+CREATE INDEX idx_code_rel_run_source_type ON code_relationships (analysis_run_id, source_symbol, relationship_type);
+CREATE INDEX idx_ai_msg_conv_status_created ON ai_messages (conversation_id, status, created_at);
+CREATE INDEX idx_repo_docs_repo_user_updated ON repository_documents (repository_id, user_id, updated_at);
+CREATE INDEX idx_email_otp_lookup_created ON email_otp_challenges (email, purpose, consumed, invalidated, created_at);

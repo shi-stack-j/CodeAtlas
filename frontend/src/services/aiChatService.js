@@ -1,12 +1,12 @@
 import apiClient, { fetchWithApiAuth } from './apiClient';
 
-export async function listAiRepositories() {
-  const response = await apiClient.get('/api/v1/ai/repositories');
+export async function listAiRepositories({ signal } = {}) {
+  const response = await apiClient.get('/api/v1/ai/repositories', { signal });
   return response.data;
 }
 
-export async function listConversations() {
-  const response = await apiClient.get('/api/v1/ai/conversations');
+export async function listConversations({ signal } = {}) {
+  const response = await apiClient.get('/api/v1/ai/conversations', { signal });
   return response.data;
 }
 
@@ -33,9 +33,10 @@ export async function deleteConversation(conversationId) {
   return response.data;
 }
 
-export async function listConversationMessages(conversationId, page = 0, size = 100) {
+export async function listConversationMessages(conversationId, page = 0, size = 100, { signal } = {}) {
   const response = await apiClient.get(`/api/v1/ai/conversations/${conversationId}/messages`, {
     params: { page, size },
+    signal,
   });
   return response.data;
 }

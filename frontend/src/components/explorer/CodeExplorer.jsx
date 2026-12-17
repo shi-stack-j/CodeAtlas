@@ -45,7 +45,8 @@ export default function CodeExplorer({
       return;
     }
 
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     const baseName = selectedFile.fileName?.replace(/\.java$/i, '') || '';
 
     async function loadOutline() {
@@ -55,56 +56,69 @@ export default function CodeExplorer({
           query: baseName,
           page: 0,
           size: 100,
+          signal,
         });
-        if (!active) return;
+        if (signal.aborted) return;
         const matched = (res?.content || []).filter(
           (sym) => sym.filePath === selectedFile.filePath
         );
         setFileSymbols(matched);
       } catch {
-        if (active) setFileSymbols([]);
+        if (!signal.aborted) setFileSymbols([]);
       } finally {
-        if (active) setLoadingFileSymbols(false);
+        if (!signal.aborted) setLoadingFileSymbols(false);
       }
     }
 
     loadOutline();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [repositoryId, analysis?.id, hasCompletedAnalysis, selectedFile?.filePath, selectedFile?.fileName]);
 
-  // Load relationships for the active analysis run once (bounded) for dependency navigation
+  // Load relationships for the active analysis run concurrently once (bounded) for dependency navigation
   useEffect(() => {
     if (!hasCompletedAnalysis || !analysis?.id) {
       setRelationships([]);
-      return;
+      return undefined;
     }
 
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     async function loadRels() {
       try {
-        const items = [];
-        let page = 0;
-        let hasNext = true;
-        while (hasNext && page < 5) {
-          const res = await listCodeRelationships(repositoryId, analysis.id, {
-            page,
-            size: 100,
-          });
-          if (res?.content?.length) items.push(...res.content);
-          hasNext = Boolean(res?.hasNext);
-          page += 1;
+        const firstPage = await listCodeRelationships(repositoryId, analysis.id, {
+          page: 0,
+          size: 100,
+          signal,
+        });
+        if (signal.aborted) return;
+        const items = firstPage?.content?.length ? [...firstPage.content] : [];
+        const totalPages = Math.min(firstPage?.totalPages || 1, 5);
+        if (firstPage?.hasNext && totalPages > 1) {
+          const restIndices = [];
+          for (let page = 1; page < totalPages; page += 1) {
+            restIndices.push(page);
+          }
+          const restPages = await Promise.all(
+            restIndices.map((page) =>
+              listCodeRelationships(repositoryId, analysis.id, { page, size: 100, signal })
+            )
+          );
+          if (signal.aborted) return;
+          for (const res of restPages) {
+            if (res?.content?.length) items.push(...res.content);
+          }
         }
-        if (active) setRelationships(items);
+        if (!signal.aborted) setRelationships(items);
       } catch {
-        if (active) setRelationships([]);
+        if (!signal.aborted) setRelationships([]);
       }
     }
 
     loadRels();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [repositoryId, analysis?.id, hasCompletedAnalysis]);
 

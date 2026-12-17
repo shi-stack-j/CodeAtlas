@@ -191,6 +191,9 @@ export default function AiChatPage() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const abortControllerRef = useRef(null);
+  const messagesAbortRef = useRef(null);
+  const streamBufferRef = useRef('');
+  const streamRafRef = useRef(null);
   const messagesEndRef = useRef(null);
 
   const selectedConfig = useMemo(
@@ -223,17 +226,22 @@ export default function AiChatPage() {
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      messagesAbortRef.current?.abort();
+      if (streamRafRef.current != null) {
+        cancelAnimationFrame(streamRafRef.current);
+      }
     };
   }, []);
 
   const loadWorkspace = useCallback(async () => {
+    const controller = new AbortController();
     setInitialLoading(true);
     setErrorMessage('');
     try {
       const [configsData, convsData, reposData] = await Promise.all([
-        listAiConfigurations(),
-        listConversations(),
-        listAiRepositories(),
+        listAiConfigurations({ signal: controller.signal }),
+        listConversations({ signal: controller.signal }),
+        listAiRepositories({ signal: controller.signal }),
       ]);
       setConfigurations(configsData);
       setConversations(convsData);
@@ -250,7 +258,9 @@ export default function AiChatPage() {
         );
       }
     } catch (err) {
-      setErrorMessage(extractApiError(err, 'Unable to load AI chat workspace.').message);
+      if (err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+        setErrorMessage(extractApiError(err, 'Unable to load AI chat workspace.').message);
+      }
     } finally {
       setInitialLoading(false);
     }
@@ -261,18 +271,27 @@ export default function AiChatPage() {
   }, [loadWorkspace]);
 
   const loadMessagesForConversation = useCallback(async (convId) => {
+    messagesAbortRef.current?.abort();
     if (!convId) {
       setMessages([]);
       return;
     }
+    const controller = new AbortController();
+    messagesAbortRef.current = controller;
     setMessagesLoading(true);
     try {
-      const page = await listConversationMessages(convId, 0, 100);
-      setMessages(page?.content || []);
+      const page = await listConversationMessages(convId, 0, 100, { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setMessages(page?.content || []);
+      }
     } catch (err) {
-      setErrorMessage(extractApiError(err, 'Unable to load conversation messages.').message);
+      if (!controller.signal.aborted && err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+        setErrorMessage(extractApiError(err, 'Unable to load conversation messages.').message);
+      }
     } finally {
-      setMessagesLoading(false);
+      if (!controller.signal.aborted) {
+        setMessagesLoading(false);
+      }
     }
   }, []);
 
@@ -450,6 +469,20 @@ export default function AiChatPage() {
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    streamBufferRef.current = '';
+    let handledStreamError = false;
+
+    const flushPendingDeltas = () => {
+      if (streamRafRef.current != null) {
+        cancelAnimationFrame(streamRafRef.current);
+        streamRafRef.current = null;
+      }
+      if (streamBufferRef.current) {
+        const chunk = streamBufferRef.current;
+        streamBufferRef.current = '';
+        setStreamingContent((prev) => prev + chunk);
+      }
+    };
 
     try {
       await streamConversationMessage(
@@ -486,9 +519,21 @@ export default function AiChatPage() {
           },
           onDelta: (deltaText) => {
             setIsRetrieving(false);
-            setStreamingContent((prev) => prev + deltaText);
+            if (!deltaText) return;
+            streamBufferRef.current += deltaText;
+            if (streamRafRef.current == null) {
+              streamRafRef.current = requestAnimationFrame(() => {
+                streamRafRef.current = null;
+                const chunk = streamBufferRef.current;
+                if (chunk) {
+                  streamBufferRef.current = '';
+                  setStreamingContent((prev) => prev + chunk);
+                }
+              });
+            }
           },
           onDone: (data) => {
+            flushPendingDeltas();
             setIsRetrieving(false);
             setStreamingContent('');
             setStreamingCitations([]);
@@ -505,6 +550,8 @@ export default function AiChatPage() {
             }
           },
           onError: (streamErr) => {
+            handledStreamError = true;
+            flushPendingDeltas();
             setIsRetrieving(false);
             setStreamingContent('');
             setStreamingCitations([]);
@@ -516,6 +563,7 @@ export default function AiChatPage() {
         }
       );
     } catch (err) {
+      flushPendingDeltas();
       if (err?.name !== 'AbortError') {
         setErrorMessage(err?.message || 'Unable to generate AI response.');
       }
@@ -523,8 +571,11 @@ export default function AiChatPage() {
       setStreamingContent('');
       setStreamingCitations([]);
       setStreamingRepoId(null);
-      loadMessagesForConversation(targetConversationId);
+      if (!handledStreamError) {
+        loadMessagesForConversation(targetConversationId);
+      }
     } finally {
+      flushPendingDeltas();
       setIsRetrieving(false);
       setIsStreaming(false);
       abortControllerRef.current = null;

@@ -1,10 +1,11 @@
 package com.codeatlas.ai.rag;
 
+import com.codeatlas.cache.RepositoryReadCache;
 import com.codeatlas.dto.AiSourceCitation;
+import com.codeatlas.dto.RepositoryFileSummaryResponse;
 import com.codeatlas.entity.*;
 import com.codeatlas.exception.ResourceNotFoundException;
 import com.codeatlas.repository.*;
-import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,8 +17,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -67,8 +66,7 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
     private final int maxFiles;
     private final int maxContextChars;
     private final int maxSnippetLines;
-
-    private volatile boolean mysqlFulltextAvailable = false;
+    private final RepositoryReadCache repositoryReadCache;
 
     @Autowired
     public RepositoryRetrievalService(
@@ -79,6 +77,7 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
             CodeRelationshipRepository codeRelationshipRepository,
             JdbcTemplate jdbcTemplate,
             DataSource dataSource,
+            RepositoryReadCache repositoryReadCache,
             @Value("${app.ai.rag.max-files:5}") int maxFiles,
             @Value("${app.ai.rag.max-context-chars:12000}") int maxContextChars,
             @Value("${app.ai.rag.max-snippet-lines:80}") int maxSnippetLines
@@ -90,37 +89,14 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
         this.codeRelationshipRepository = codeRelationshipRepository;
         this.jdbcTemplate = jdbcTemplate;
         this.dataSource = dataSource;
+        this.repositoryReadCache = repositoryReadCache;
         this.maxFiles = Math.max(1, maxFiles);
         this.maxContextChars = Math.max(1500, maxContextChars);
         this.maxSnippetLines = Math.max(15, maxSnippetLines);
     }
 
-    @PostConstruct
-    void initMysqlFulltextIfSupported() {
-        try (Connection connection = dataSource.getConnection()) {
-            DatabaseMetaData meta = connection.getMetaData();
-            String product = meta.getDatabaseProductName();
-            if (product != null && product.toLowerCase(Locale.ROOT).contains("mysql")) {
-                Integer existing = jdbcTemplate.queryForObject(
-                        """
-                        SELECT COUNT(*) FROM information_schema.STATISTICS
-                        WHERE TABLE_SCHEMA = DATABASE()
-                          AND TABLE_NAME = 'repository_files'
-                          AND INDEX_NAME = 'ft_repo_files_rag'
-                        """,
-                        Integer.class
-                );
-                if (existing != null && existing == 0) {
-                    jdbcTemplate.execute(
-                            "ALTER TABLE repository_files ADD FULLTEXT INDEX ft_repo_files_rag (file_path, file_name, file_content)"
-                    );
-                }
-                this.mysqlFulltextAvailable = true;
-            }
-        } catch (Exception ex) {
-            this.mysqlFulltextAvailable = false;
-            log.debug("MySQL FULLTEXT index initialization skipped on current datasource: {}", ex.getMessage());
-        }
+    public void evictRepositoryCache(UUID repositoryId) {
+        repositoryReadCache.evictRepository(repositoryId);
     }
 
     @Override
@@ -138,21 +114,20 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
             return buildEmptyContext(repository, analysisAvailable);
         }
 
+        UUID analysisRunId = latestAnalysisOpt.map(AnalysisRun::getId).orElse(null);
+        RepositoryReadCache.RagMetadataIndex index = loadOrBuildRagIndex(userId, repositoryId, analysisRunId);
+
         Map<UUID, CandidateFileScore> candidates = new LinkedHashMap<>();
         List<String> relationshipSummaries = new ArrayList<>();
         Set<String> seenRelationships = new LinkedHashSet<>();
 
-        // 1. MySQL 8 FULLTEXT relevance search (when running against MySQL)
-        if (mysqlFulltextAvailable) {
-            collectMysqlFulltextCandidates(repositoryId, question, candidates);
-        }
+        // 1. In-memory path/filename matching across indexed repository summaries (0 extra DB queries)
+        collectPathSummaryCandidates(index.fileSummaries(), tokens, candidates);
 
-        // 2. JavaParser symbol, annotation, and relationship search (when analysis exists)
-        if (latestAnalysisOpt.isPresent()) {
-            UUID analysisRunId = latestAnalysisOpt.get().getId();
-            collectSymbolAndRelationshipCandidates(
-                    repositoryId,
-                    analysisRunId,
+        // 2. In-memory AST symbol, annotation, and relationship matching + 1-hop dependency expansion
+        if (analysisRunId != null) {
+            collectSymbolAndRelationshipCandidatesFromIndex(
+                    index,
                     tokens,
                     candidates,
                     relationshipSummaries,
@@ -160,15 +135,15 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
             );
         }
 
-        // 3. Bounded SQL keyword / filename / path search (hybrid supplement + H2 compatibility)
-        collectKeywordFileCandidates(repositoryId, tokens, candidates);
+        // 3. Single batched SQL content-match query returning ONLY candidate UUIDs (1 query instead of 12)
+        collectKeywordFileIdsSingleQuery(repositoryId, tokens, candidates);
 
         if (candidates.isEmpty()) {
             return buildEmptyContext(repository, analysisAvailable);
         }
 
-        // Hydrate any candidates referenced solely by ID from FULLTEXT/symbols before scoring
-        hydrateMissingFiles(repositoryId, candidates);
+        // Pre-rank and hydrate ONLY top candidate files' LONGTEXT contents in 1 PK batch query
+        hydrateTopCandidates(repositoryId, candidates, Math.max(maxFiles * 4, 20));
 
         // Compute hybrid relevance score for every deduplicated file candidate
         List<ScoredFile> ranked = new ArrayList<>();
@@ -280,49 +255,48 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
         );
     }
 
-    private void collectMysqlFulltextCandidates(
-            UUID repositoryId,
-            String question,
+    private RepositoryReadCache.RagMetadataIndex loadOrBuildRagIndex(UUID userId, UUID repositoryId, UUID analysisRunId) {
+        Optional<RepositoryReadCache.RagMetadataIndex> cached =
+                repositoryReadCache.getRagIndex(userId, repositoryId, analysisRunId);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        List<RepositoryFileSummaryResponse> summaries =
+                repositoryFileRepository.findFileSummariesListByRepositoryId(repositoryId, PageRequest.of(0, 300));
+        List<CodeSymbol> symbols = analysisRunId != null
+                ? codeSymbolRepository.findSymbolsForDocumentation(analysisRunId, PageRequest.of(0, 1000))
+                : List.of();
+        List<CodeRelationship> relationships = analysisRunId != null
+                ? codeRelationshipRepository.findTopByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(
+                        analysisRunId, PageRequest.of(0, 500))
+                : List.of();
+
+        RepositoryReadCache.RagMetadataIndex built =
+                new RepositoryReadCache.RagMetadataIndex(summaries, symbols, relationships);
+        repositoryReadCache.putRagIndex(userId, repositoryId, analysisRunId, built);
+        return built;
+    }
+
+    private void collectPathSummaryCandidates(
+            List<RepositoryFileSummaryResponse> summaries,
+            QueryTokens tokens,
             Map<UUID, CandidateFileScore> candidates
     ) {
-        String sanitizedQuery = question == null ? "" : question.trim();
-        if (sanitizedQuery.length() < 2) {
-            return;
-        }
-        try {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    """
-                    SELECT id, MATCH(file_path, file_name, file_content) AGAINST (? IN NATURAL LANGUAGE MODE) AS ft_score
-                    FROM repository_files
-                    WHERE repository_id = ?
-                      AND MATCH(file_path, file_name, file_content) AGAINST (? IN NATURAL LANGUAGE MODE) > 0
-                    ORDER BY ft_score DESC
-                    LIMIT 25
-                    """,
-                    sanitizedQuery,
-                    repositoryId.toString(),
-                    sanitizedQuery
-            );
-            for (Map<String, Object> row : rows) {
-                Object idVal = row.get("id");
-                Object scoreVal = row.get("ft_score");
-                if (idVal == null) {
-                    continue;
+        for (RepositoryFileSummaryResponse summary : summaries) {
+            String lowerPath = summary.filePath().toLowerCase(Locale.ROOT);
+            String lowerName = summary.fileName().toLowerCase(Locale.ROOT);
+            for (String term : tokens.searchTerms()) {
+                if (lowerName.contains(term) || lowerPath.contains(term)) {
+                    CandidateFileScore candidate = candidates.computeIfAbsent(summary.id(), CandidateFileScore::new);
+                    candidate.matchedTerms.add(term);
+                    candidate.addReason("Path match (" + term + ")");
                 }
-                UUID fileId = UUID.fromString(idVal.toString());
-                double ftScore = scoreVal instanceof Number num ? num.doubleValue() : 1.0;
-                CandidateFileScore candidate = candidates.computeIfAbsent(fileId, CandidateFileScore::new);
-                candidate.fulltextScore = Math.max(candidate.fulltextScore, ftScore);
-                candidate.addReason("Full-text keyword match");
             }
-        } catch (DataAccessException ex) {
-            log.debug("MySQL FULLTEXT query skipped/failed cleanly: {}", ex.getMessage());
         }
     }
 
-    private void collectSymbolAndRelationshipCandidates(
-            UUID repositoryId,
-            UUID analysisRunId,
+    private void collectSymbolAndRelationshipCandidatesFromIndex(
+            RepositoryReadCache.RagMetadataIndex index,
             QueryTokens tokens,
             Map<UUID, CandidateFileScore> candidates,
             List<String> relationshipSummaries,
@@ -330,87 +304,157 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
     ) {
         Set<String> relatedTypeNames = new LinkedHashSet<>();
 
-        for (String term : tokens.searchTerms()) {
-            List<CodeSymbol> matchedSymbols = codeSymbolRepository.findMatchingSymbolsForRag(
-                    analysisRunId,
-                    term,
-                    PageRequest.of(0, 20)
-            );
-            for (CodeSymbol symbol : matchedSymbols) {
-                UUID repoFileId = symbol.getFileAnalysis().getRepositoryFileId();
-                if (repoFileId == null) {
-                    continue;
-                }
-                CandidateFileScore candidate = candidates.computeIfAbsent(repoFileId, CandidateFileScore::new);
-                candidate.addMatchedSymbol(symbol);
-                candidate.addReason("Symbol " + symbol.getSymbolName());
-                if (symbol.getParentSymbolName() != null && !symbol.getParentSymbolName().isBlank()) {
-                    relatedTypeNames.add(symbol.getParentSymbolName());
-                } else if (TYPE_SYMBOL_TYPES.contains(symbol.getSymbolType())) {
-                    relatedTypeNames.add(symbol.getSymbolName());
+        for (CodeSymbol symbol : index.symbols()) {
+            String lowerName = lowerOrEmpty(symbol.getSymbolName());
+            String lowerQual = lowerOrEmpty(symbol.getQualifiedName());
+            String lowerAnn = lowerOrEmpty(symbol.getAnnotations());
+            String lowerSpring = lowerOrEmpty(symbol.getSpringAnnotations());
+            String lowerRet = lowerOrEmpty(symbol.getReturnOrFieldType());
+            String lowerPkg = symbol.getFileAnalysis() != null
+                    ? lowerOrEmpty(symbol.getFileAnalysis().getPackageName())
+                    : "";
+
+            boolean matched = false;
+            for (String term : tokens.searchTerms()) {
+                if (lowerName.contains(term)
+                        || lowerQual.contains(term)
+                        || lowerAnn.contains(term)
+                        || lowerSpring.contains(term)
+                        || lowerRet.contains(term)
+                        || lowerPkg.contains(term)) {
+                    matched = true;
+                    break;
                 }
             }
-
-            List<CodeRelationship> rels = codeRelationshipRepository.findMatchingRelationshipsForRag(
-                    analysisRunId,
-                    term,
-                    PageRequest.of(0, 15)
-            );
-            for (CodeRelationship rel : rels) {
-                addRelationshipSummary(rel, relationshipSummaries, seenRelationships);
-                extractSimpleTypeName(rel.getSourceSymbol()).ifPresent(relatedTypeNames::add);
-                extractSimpleTypeName(rel.getTargetName()).ifPresent(relatedTypeNames::add);
-                extractSimpleTypeName(rel.getTargetQualifiedName()).ifPresent(relatedTypeNames::add);
+            if (!matched) {
+                continue;
+            }
+            UUID repoFileId = symbol.getFileAnalysis() != null ? symbol.getFileAnalysis().getRepositoryFileId() : null;
+            if (repoFileId == null) {
+                continue;
+            }
+            CandidateFileScore candidate = candidates.computeIfAbsent(repoFileId, CandidateFileScore::new);
+            candidate.addMatchedSymbol(symbol);
+            candidate.addReason("Symbol " + symbol.getSymbolName());
+            if (symbol.getParentSymbolName() != null && !symbol.getParentSymbolName().isBlank()) {
+                relatedTypeNames.add(symbol.getParentSymbolName());
+            } else if (TYPE_SYMBOL_TYPES.contains(symbol.getSymbolType())) {
+                relatedTypeNames.add(symbol.getSymbolName());
             }
         }
 
-        // Expand up to 10 connected types from CodeRelationship edges
-        int expanded = 0;
-        for (String typeName : relatedTypeNames) {
-            if (expanded >= 10) {
-                break;
+        for (CodeRelationship rel : index.relationships()) {
+            String lowerSource = lowerOrEmpty(rel.getSourceSymbol());
+            String lowerTarget = lowerOrEmpty(rel.getTargetName());
+            String lowerTargetQual = lowerOrEmpty(rel.getTargetQualifiedName());
+
+            boolean matched = false;
+            for (String term : tokens.searchTerms()) {
+                if (lowerSource.contains(term)
+                        || lowerTarget.contains(term)
+                        || lowerTargetQual.contains(term)) {
+                    matched = true;
+                    break;
+                }
             }
-            List<CodeSymbol> typeSymbols = codeSymbolRepository.findTypeSymbolsByExactName(
-                    analysisRunId,
-                    typeName,
-                    PageRequest.of(0, 3)
-            );
-            for (CodeSymbol typeSym : typeSymbols) {
-                UUID repoFileId = typeSym.getFileAnalysis().getRepositoryFileId();
-                if (repoFileId == null) {
+            if (!matched) {
+                continue;
+            }
+            addRelationshipSummary(rel, relationshipSummaries, seenRelationships);
+            extractSimpleTypeName(rel.getSourceSymbol()).ifPresent(relatedTypeNames::add);
+            extractSimpleTypeName(rel.getTargetName()).ifPresent(relatedTypeNames::add);
+            extractSimpleTypeName(rel.getTargetQualifiedName()).ifPresent(relatedTypeNames::add);
+        }
+
+        if (!relatedTypeNames.isEmpty()) {
+            Set<String> lowerRelated = new HashSet<>();
+            int count = 0;
+            for (String name : relatedTypeNames) {
+                if (count++ >= 12) {
+                    break;
+                }
+                lowerRelated.add(name.toLowerCase(Locale.ROOT));
+            }
+            for (CodeSymbol typeSym : index.symbols()) {
+                if (!TYPE_SYMBOL_TYPES.contains(typeSym.getSymbolType())) {
                     continue;
                 }
-                CandidateFileScore candidate = candidates.computeIfAbsent(repoFileId, CandidateFileScore::new);
-                candidate.relationshipBoost = Math.min(24.0, candidate.relationshipBoost + 12.0);
-                candidate.addMatchedSymbol(typeSym);
-                candidate.addReason("Architectural dependency (" + typeSym.getSymbolName() + ")");
-                expanded++;
+                String symLower = lowerOrEmpty(typeSym.getSymbolName());
+                String qualLower = lowerOrEmpty(typeSym.getQualifiedName());
+                if (lowerRelated.contains(symLower) || lowerRelated.contains(qualLower)) {
+                    UUID repoFileId = typeSym.getFileAnalysis() != null
+                            ? typeSym.getFileAnalysis().getRepositoryFileId() : null;
+                    if (repoFileId == null) {
+                        continue;
+                    }
+                    CandidateFileScore candidate = candidates.computeIfAbsent(repoFileId, CandidateFileScore::new);
+                    candidate.relationshipBoost = Math.min(24.0, candidate.relationshipBoost + 12.0);
+                    candidate.addMatchedSymbol(typeSym);
+                    candidate.addReason("Architectural dependency (" + typeSym.getSymbolName() + ")");
+                }
             }
         }
     }
 
-    private void collectKeywordFileCandidates(
+    private void collectKeywordFileIdsSingleQuery(
             UUID repositoryId,
             QueryTokens tokens,
             Map<UUID, CandidateFileScore> candidates
     ) {
-        for (String term : tokens.searchTerms()) {
-            List<RepositoryFile> files = repositoryFileRepository.searchFilesByTermForRag(
-                    repositoryId,
-                    term,
-                    PageRequest.of(0, 15)
-            );
-            for (RepositoryFile file : files) {
-                CandidateFileScore candidate = candidates.computeIfAbsent(file.getId(), CandidateFileScore::new);
-                candidate.file = file;
-                candidate.matchedTerms.add(term);
+        List<String> terms = tokens.searchTerms().stream()
+                .filter(t -> t.length() >= 3)
+                .limit(6)
+                .toList();
+        if (terms.isEmpty()) {
+            return;
+        }
+
+        StringBuilder sql = new StringBuilder("SELECT id FROM repository_files WHERE repository_id = ? AND (");
+        List<Object> params = new ArrayList<>(terms.size() * 2 + 1);
+        params.add(repositoryId.toString());
+        for (int i = 0; i < terms.size(); i++) {
+            if (i > 0) {
+                sql.append(" OR ");
             }
+            sql.append("LOWER(file_path) LIKE ? OR LOWER(file_content) LIKE ?");
+            String pattern = "%" + terms.get(i) + "%";
+            params.add(pattern);
+            params.add(pattern);
+        }
+        sql.append(") ORDER BY file_path ASC LIMIT 25");
+
+        try {
+            List<String> ids = jdbcTemplate.queryForList(sql.toString(), String.class, params.toArray());
+            for (String rawId : ids) {
+                if (rawId == null) {
+                    continue;
+                }
+                UUID fileId = UUID.fromString(rawId);
+                CandidateFileScore candidate = candidates.computeIfAbsent(fileId, CandidateFileScore::new);
+                candidate.fulltextScore = Math.max(candidate.fulltextScore, 1.0);
+                candidate.addReason("Content keyword match");
+            }
+        } catch (DataAccessException ex) {
+            log.debug("Single-query RAG file content lookup failed cleanly: {}", ex.getMessage());
         }
     }
 
-    private void hydrateMissingFiles(UUID repositoryId, Map<UUID, CandidateFileScore> candidates) {
-        List<UUID> missingIds = new ArrayList<>();
-        for (CandidateFileScore candidate : candidates.values()) {
+    private void hydrateTopCandidates(
+            UUID repositoryId,
+            Map<UUID, CandidateFileScore> candidates,
+            int maxHydrateCount
+    ) {
+        List<CandidateFileScore> ordered = new ArrayList<>(candidates.values());
+        ordered.sort((a, b) -> {
+            int cmp = Double.compare(b.preScore(), a.preScore());
+            return cmp != 0 ? cmp : a.fileId.compareTo(b.fileId);
+        });
+
+        List<UUID> missingIds = new ArrayList<>(Math.min(ordered.size(), maxHydrateCount));
+        for (CandidateFileScore candidate : ordered) {
+            if (missingIds.size() >= maxHydrateCount) {
+                break;
+            }
             if (candidate.file == null) {
                 missingIds.add(candidate.fileId);
             }
@@ -424,6 +468,10 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
                 candidate.file = file;
             }
         }
+    }
+
+    private static String lowerOrEmpty(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT);
     }
 
     private double computeHybridScore(CandidateFileScore candidate, QueryTokens tokens) {
@@ -786,6 +834,13 @@ public class RepositoryRetrievalService implements RepositoryContextRetriever {
 
         String summarizeReasons() {
             return reasons.isEmpty() ? "Keyword match" : String.join(" · ", reasons);
+        }
+
+        double preScore() {
+            return fulltextScore * 6.0
+                    + relationshipBoost
+                    + matchedSymbols.size() * 14.0
+                    + matchedTerms.size() * 10.0;
         }
     }
 }

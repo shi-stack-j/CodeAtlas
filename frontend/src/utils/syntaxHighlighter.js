@@ -38,9 +38,19 @@ function resolveKeywordSet(language, extension) {
   return GENERIC_KEYWORDS;
 }
 
+function pushToken(tokens, type, text) {
+  if (!text) return;
+  const last = tokens[tokens.length - 1];
+  if (last && last.type === type) {
+    last.text += text;
+  } else {
+    tokens.push({ type, text });
+  }
+}
+
 /**
  * Tokenizes source code lines with persistent multi-line block-comment state.
- * Designed around Java first while supporting clean fallback highlighting for config/web files.
+ * Merges adjacent tokens of identical type to minimize DOM span nodes.
  */
 export function tokenizeSourceLines(source, language, extension) {
   const lines = (source || '').split('\n');
@@ -49,11 +59,12 @@ export function tokenizeSourceLines(source, language, extension) {
   const isMarkup = lang === 'xml' || lang === 'html';
 
   let inBlockComment = false;
-  const tokenizedLines = [];
+  const tokenizedLines = new Array(lines.length);
 
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
     if (isMarkup) {
-      tokenizedLines.push(tokenizeMarkupLine(line));
+      tokenizedLines[lineIdx] = tokenizeMarkupLine(line);
       continue;
     }
 
@@ -65,10 +76,10 @@ export function tokenizeSourceLines(source, language, extension) {
       if (inBlockComment) {
         const endIdx = line.indexOf('*/', i);
         if (endIdx === -1) {
-          tokens.push({ type: 'comment', text: line.slice(i) });
+          pushToken(tokens, 'comment', line.slice(i));
           i = len;
         } else {
-          tokens.push({ type: 'comment', text: line.slice(i, endIdx + 2) });
+          pushToken(tokens, 'comment', line.slice(i, endIdx + 2));
           i = endIdx + 2;
           inBlockComment = false;
         }
@@ -80,7 +91,7 @@ export function tokenizeSourceLines(source, language, extension) {
 
       // Line comment
       if (ch === '/' && next === '/') {
-        tokens.push({ type: 'comment', text: line.slice(i) });
+        pushToken(tokens, 'comment', line.slice(i));
         break;
       }
 
@@ -88,11 +99,11 @@ export function tokenizeSourceLines(source, language, extension) {
       if (ch === '/' && next === '*') {
         const endIdx = line.indexOf('*/', i + 2);
         if (endIdx === -1) {
-          tokens.push({ type: 'comment', text: line.slice(i) });
+          pushToken(tokens, 'comment', line.slice(i));
           inBlockComment = true;
           break;
         } else {
-          tokens.push({ type: 'comment', text: line.slice(i, endIdx + 2) });
+          pushToken(tokens, 'comment', line.slice(i, endIdx + 2));
           i = endIdx + 2;
           continue;
         }
@@ -100,7 +111,7 @@ export function tokenizeSourceLines(source, language, extension) {
 
       // Hash comments in properties/yaml/shell/python
       if (ch === '#' && lang !== 'java') {
-        tokens.push({ type: 'comment', text: line.slice(i) });
+        pushToken(tokens, 'comment', line.slice(i));
         break;
       }
 
@@ -119,7 +130,7 @@ export function tokenizeSourceLines(source, language, extension) {
           }
           j += 1;
         }
-        tokens.push({ type: 'string', text: line.slice(i, j) });
+        pushToken(tokens, 'string', line.slice(i, j));
         i = j;
         continue;
       }
@@ -128,7 +139,7 @@ export function tokenizeSourceLines(source, language, extension) {
       if (ch === '@' && /[A-Za-z_]/.test(next || '')) {
         let j = i + 1;
         while (j < len && /[A-Za-z0-9_.]/.test(line[j])) j++;
-        tokens.push({ type: 'annotation', text: line.slice(i, j) });
+        pushToken(tokens, 'annotation', line.slice(i, j));
         i = j;
         continue;
       }
@@ -137,7 +148,7 @@ export function tokenizeSourceLines(source, language, extension) {
       if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
         let j = i + 1;
         while (j < len && /[0-9a-fA-FxX._lLfFdD]/.test(line[j])) j++;
-        tokens.push({ type: 'number', text: line.slice(i, j) });
+        pushToken(tokens, 'number', line.slice(i, j));
         i = j;
         continue;
       }
@@ -148,11 +159,11 @@ export function tokenizeSourceLines(source, language, extension) {
         while (j < len && /[A-Za-z0-9_$]/.test(line[j])) j++;
         const word = line.slice(i, j);
         if (keywords && keywords.has(word)) {
-          tokens.push({ type: 'keyword', text: word });
+          pushToken(tokens, 'keyword', word);
         } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
-          tokens.push({ type: 'type', text: word });
+          pushToken(tokens, 'type', word);
         } else {
-          tokens.push({ type: 'plain', text: word });
+          pushToken(tokens, 'plain', word);
         }
         i = j;
         continue;
@@ -167,14 +178,11 @@ export function tokenizeSourceLines(source, language, extension) {
         j++;
       }
       const chunk = line.slice(i, j);
-      tokens.push({
-        type: /^\s+$/.test(chunk) ? 'plain' : 'operator',
-        text: chunk,
-      });
+      pushToken(tokens, /^\s+$/.test(chunk) ? 'plain' : 'operator', chunk);
       i = j;
     }
 
-    tokenizedLines.push(tokens);
+    tokenizedLines[lineIdx] = tokens;
   }
 
   return tokenizedLines;

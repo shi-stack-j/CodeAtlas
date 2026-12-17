@@ -1,5 +1,6 @@
 package com.codeatlas.service;
 
+import com.codeatlas.cache.RepositoryReadCache;
 import com.codeatlas.dto.*;
 import com.codeatlas.entity.*;
 import com.codeatlas.exception.BadRequestException;
@@ -15,6 +16,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -33,6 +35,8 @@ public class RepositoryAnalysisService {
     private final CodeRelationshipRepository codeRelationshipRepository;
     private final RepositoryAnalysisWorker analysisWorker;
     private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate readOnlyTransactionTemplate;
+    private final RepositoryReadCache repositoryReadCache;
 
     public RepositoryAnalysisService(
             CodeRepositoryRepository repositoryRepository,
@@ -41,7 +45,8 @@ public class RepositoryAnalysisService {
             CodeSymbolRepository codeSymbolRepository,
             CodeRelationshipRepository codeRelationshipRepository,
             RepositoryAnalysisWorker analysisWorker,
-            TransactionTemplate transactionTemplate
+            TransactionTemplate transactionTemplate,
+            RepositoryReadCache repositoryReadCache
     ) {
         this.repositoryRepository = repositoryRepository;
         this.analysisRunRepository = analysisRunRepository;
@@ -50,6 +55,17 @@ public class RepositoryAnalysisService {
         this.codeRelationshipRepository = codeRelationshipRepository;
         this.analysisWorker = analysisWorker;
         this.transactionTemplate = transactionTemplate;
+        this.readOnlyTransactionTemplate = createReadOnlyTemplate(transactionTemplate);
+        this.repositoryReadCache = repositoryReadCache;
+    }
+
+    private static TransactionTemplate createReadOnlyTemplate(TransactionTemplate base) {
+        if (base != null && base.getTransactionManager() != null) {
+            TransactionTemplate readOnly = new TransactionTemplate(base.getTransactionManager());
+            readOnly.setReadOnly(true);
+            return readOnly;
+        }
+        return base;
     }
 
     public AnalysisRunResponse startAnalysis(UUID userId, UUID repositoryId) {
@@ -79,26 +95,37 @@ public class RepositoryAnalysisService {
             return analysisRunRepository.save(run);
         });
 
+        repositoryReadCache.evictRepositoryAnalysis(repositoryId);
         analysisWorker.analyzeAsync(createdRun.getId(), repositoryId);
         return AnalysisRunResponse.from(createdRun);
     }
 
-    @Transactional(readOnly = true)
     public AnalysisRunResponse getLatestAnalysis(UUID userId, UUID repositoryId) {
-        verifyRepositoryOwnership(userId, repositoryId);
-        AnalysisRun run = analysisRunRepository.findFirstByRepositoryIdOrderByStartedAtDesc(repositoryId)
-                .orElseThrow(() -> new ResourceNotFoundException("No code analysis run found for this repository"));
-        return AnalysisRunResponse.from(run);
+        Optional<AnalysisRunResponse> cached = repositoryReadCache.getLatestAnalysis(userId, repositoryId);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        AnalysisRunResponse response = readOnlyTransactionTemplate.execute(txStatus -> {
+            AnalysisRun run = analysisRunRepository
+                    .findFirstByRepositoryIdAndRepositoryUserIdOrderByStartedAtDesc(repositoryId, userId)
+                    .orElseThrow(() -> {
+                        if (!repositoryRepository.existsByIdAndUserId(repositoryId, userId)) {
+                            return new ResourceNotFoundException("Repository was not found");
+                        }
+                        return new ResourceNotFoundException("No code analysis run found for this repository");
+                    });
+            return AnalysisRunResponse.from(run);
+        });
+        repositoryReadCache.putLatestAnalysis(userId, repositoryId, response);
+        return response;
     }
 
     @Transactional(readOnly = true)
     public AnalysisRunResponse getAnalysis(UUID userId, UUID repositoryId, UUID analysisId) {
-        verifyRepositoryOwnership(userId, repositoryId);
-        AnalysisRun run = findOwnedAnalysisRun(repositoryId, analysisId);
+        AnalysisRun run = findOwnedAnalysisRun(userId, repositoryId, analysisId);
         return AnalysisRunResponse.from(run);
     }
 
-    @Transactional(readOnly = true)
     public PagedResponse<AnalyzedJavaFileResponse> listAnalyzedFiles(
             UUID userId,
             UUID repositoryId,
@@ -106,18 +133,26 @@ public class RepositoryAnalysisService {
             int page,
             int size
     ) {
-        verifyRepositoryOwnership(userId, repositoryId);
-        findOwnedAnalysisRun(repositoryId, analysisId);
+        int safePage = Math.max(page, 0);
+        int safeSize = clampSize(size);
+        Optional<PagedResponse<AnalyzedJavaFileResponse>> cached =
+                repositoryReadCache.getAnalyzedFiles(userId, repositoryId, analysisId, safePage, safeSize);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
 
-        Pageable pageable = PageRequest.of(Math.max(page, 0), clampSize(size));
-        Page<AnalyzedJavaFileResponse> result = analyzedJavaFileRepository
-                .findByAnalysisRunIdOrderByFilePathAsc(analysisId, pageable)
-                .map(AnalyzedJavaFileResponse::from);
-
-        return PagedResponse.from(result);
+        PagedResponse<AnalyzedJavaFileResponse> response = readOnlyTransactionTemplate.execute(txStatus -> {
+            verifyOwnedAnalysisRun(userId, repositoryId, analysisId);
+            Pageable pageable = PageRequest.of(safePage, safeSize);
+            Page<AnalyzedJavaFileResponse> result = analyzedJavaFileRepository
+                    .findByAnalysisRunIdOrderByFilePathAsc(analysisId, pageable)
+                    .map(AnalyzedJavaFileResponse::from);
+            return PagedResponse.from(result);
+        });
+        repositoryReadCache.putAnalyzedFiles(userId, repositoryId, analysisId, safePage, safeSize, response);
+        return response;
     }
 
-    @Transactional(readOnly = true)
     public PagedResponse<CodeSymbolResponse> listSymbols(
             UUID userId,
             UUID repositoryId,
@@ -127,21 +162,30 @@ public class RepositoryAnalysisService {
             int page,
             int size
     ) {
-        verifyRepositoryOwnership(userId, repositoryId);
-        findOwnedAnalysisRun(repositoryId, analysisId);
-
         SymbolType symbolType = parseSymbolType(symbolTypeParam);
         String normalizedQuery = (query == null || query.isBlank()) ? null : query.trim();
+        int safePage = Math.max(page, 0);
+        int safeSize = clampSize(size);
+        String typeName = symbolType != null ? symbolType.name() : null;
 
-        Pageable pageable = PageRequest.of(Math.max(page, 0), clampSize(size));
-        Page<CodeSymbolResponse> result = codeSymbolRepository
-                .searchSymbols(analysisId, symbolType, normalizedQuery, pageable)
-                .map(CodeSymbolResponse::from);
+        Optional<PagedResponse<CodeSymbolResponse>> cached = repositoryReadCache.getSymbols(
+                userId, repositoryId, analysisId, typeName, normalizedQuery, safePage, safeSize);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
 
-        return PagedResponse.from(result);
+        PagedResponse<CodeSymbolResponse> response = readOnlyTransactionTemplate.execute(txStatus -> {
+            verifyOwnedAnalysisRun(userId, repositoryId, analysisId);
+            Pageable pageable = PageRequest.of(safePage, safeSize);
+            Page<CodeSymbolResponse> result = codeSymbolRepository
+                    .searchSymbols(analysisId, symbolType, normalizedQuery, pageable);
+            return PagedResponse.from(result);
+        });
+        repositoryReadCache.putSymbols(
+                userId, repositoryId, analysisId, typeName, normalizedQuery, safePage, safeSize, response);
+        return response;
     }
 
-    @Transactional(readOnly = true)
     public PagedResponse<CodeRelationshipResponse> listRelationships(
             UUID userId,
             UUID repositoryId,
@@ -149,26 +193,44 @@ public class RepositoryAnalysisService {
             int page,
             int size
     ) {
-        verifyRepositoryOwnership(userId, repositoryId);
-        findOwnedAnalysisRun(repositoryId, analysisId);
-
-        Pageable pageable = PageRequest.of(Math.max(page, 0), clampSize(size));
-        Page<CodeRelationshipResponse> result = codeRelationshipRepository
-                .findByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(analysisId, pageable)
-                .map(CodeRelationshipResponse::from);
-
-        return PagedResponse.from(result);
-    }
-
-    private void verifyRepositoryOwnership(UUID userId, UUID repositoryId) {
-        if (repositoryRepository.findByIdAndUserId(repositoryId, userId).isEmpty()) {
-            throw new ResourceNotFoundException("Repository was not found");
+        int safePage = Math.max(page, 0);
+        int safeSize = clampSize(size);
+        Optional<PagedResponse<CodeRelationshipResponse>> cached =
+                repositoryReadCache.getRelationships(userId, repositoryId, analysisId, safePage, safeSize);
+        if (cached.isPresent()) {
+            return cached.get();
         }
+
+        PagedResponse<CodeRelationshipResponse> response = readOnlyTransactionTemplate.execute(txStatus -> {
+            verifyOwnedAnalysisRun(userId, repositoryId, analysisId);
+            Pageable pageable = PageRequest.of(safePage, safeSize);
+            Page<CodeRelationshipResponse> result = codeRelationshipRepository
+                    .findByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(analysisId, pageable)
+                    .map(CodeRelationshipResponse::from);
+            return PagedResponse.from(result);
+        });
+        repositoryReadCache.putRelationships(userId, repositoryId, analysisId, safePage, safeSize, response);
+        return response;
     }
 
-    private AnalysisRun findOwnedAnalysisRun(UUID repositoryId, UUID analysisId) {
-        return analysisRunRepository.findByIdAndRepositoryId(analysisId, repositoryId)
-                .orElseThrow(() -> new ResourceNotFoundException("Analysis run was not found"));
+    private AnalysisRun findOwnedAnalysisRun(UUID userId, UUID repositoryId, UUID analysisId) {
+        return analysisRunRepository
+                .findByIdAndRepositoryIdAndRepositoryUserId(analysisId, repositoryId, userId)
+                .orElseThrow(() -> {
+                    if (!repositoryRepository.existsByIdAndUserId(repositoryId, userId)) {
+                        return new ResourceNotFoundException("Repository was not found");
+                    }
+                    return new ResourceNotFoundException("Analysis run was not found");
+                });
+    }
+
+    private void verifyOwnedAnalysisRun(UUID userId, UUID repositoryId, UUID analysisId) {
+        if (!analysisRunRepository.existsByIdAndRepositoryIdAndRepositoryUserId(analysisId, repositoryId, userId)) {
+            if (!repositoryRepository.existsByIdAndUserId(repositoryId, userId)) {
+                throw new ResourceNotFoundException("Repository was not found");
+            }
+            throw new ResourceNotFoundException("Analysis run was not found");
+        }
     }
 
     private static SymbolType parseSymbolType(String rawType) {

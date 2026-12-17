@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { getSampleWorkspace } from '../services/workspaceService';
 
 const WorkspaceContext = createContext(null);
@@ -40,36 +40,49 @@ export function WorkspaceProvider({ children }) {
     return workspace.files[selectedFilePath] || null;
   }, [workspace, selectedFilePath]);
 
-  const selectFileAndSyncNode = (filePath) => {
+  const selectFileAndSyncNode = useCallback((filePath) => {
     setSelectedFilePath(filePath);
     if (!workspace?.architecture?.nodes) return;
     const matchedNode = workspace.architecture.nodes.find((n) => n.filePath === filePath);
     if (matchedNode) {
       setSelectedNodeId(matchedNode.id);
     }
-  };
+  }, [workspace]);
 
-  const selectNodeAndSyncFile = (nodeId) => {
+  const selectNodeAndSyncFile = useCallback((nodeId) => {
     setSelectedNodeId(nodeId);
     if (!workspace?.architecture?.nodes) return;
     const node = workspace.architecture.nodes.find((n) => n.id === nodeId);
     if (node?.filePath && workspace.files?.[node.filePath]) {
       setSelectedFilePath(node.filePath);
     }
-  };
+  }, [workspace]);
 
-  const value = {
-    workspace,
-    loading,
-    error,
-    selectedFilePath,
-    selectedFile,
-    selectedNodeId,
-    activeTab,
-    setActiveTab,
-    selectFile: selectFileAndSyncNode,
-    selectNode: selectNodeAndSyncFile,
-  };
+  const value = useMemo(
+    () => ({
+      workspace,
+      loading,
+      error,
+      selectedFilePath,
+      selectedFile,
+      selectedNodeId,
+      activeTab,
+      setActiveTab,
+      selectFile: selectFileAndSyncNode,
+      selectNode: selectNodeAndSyncFile,
+    }),
+    [
+      workspace,
+      loading,
+      error,
+      selectedFilePath,
+      selectedFile,
+      selectedNodeId,
+      activeTab,
+      selectFileAndSyncNode,
+      selectNodeAndSyncFile,
+    ]
+  );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }

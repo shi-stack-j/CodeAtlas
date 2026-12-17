@@ -103,36 +103,43 @@ export default function RepositoryDocumentationPanel({
   const [sessionKeyDraft, setSessionKeyDraft] = useState('');
   const [showSessionKey, setShowSessionKey] = useState(false);
 
-  const loadInitial = useCallback(async () => {
-    setLoading(true);
-    setErrorMessage('');
-    try {
-      const [docs, configs] = await Promise.all([
-        listRepositoryDocuments(repositoryId),
-        listAiConfigurations(),
-      ]);
+  const loadInitial = useCallback(
+    async ({ signal } = {}) => {
+      setLoading(true);
+      setErrorMessage('');
+      try {
+        const [docs, configs] = await Promise.all([
+          listRepositoryDocuments(repositoryId, { signal }),
+          listAiConfigurations({ signal }),
+        ]);
+        if (signal?.aborted) return;
 
-      const mapped = {};
-      for (const doc of docs || []) {
-        mapped[doc.category] = doc;
-      }
-      setDocumentsByCategory(mapped);
-      setConfigurations(configs || []);
+        const mapped = {};
+        for (const doc of docs || []) {
+          mapped[doc.category] = doc;
+        }
+        setDocumentsByCategory(mapped);
+        setConfigurations(configs || []);
 
-      if (configs && configs.length > 0) {
-        setSelectedConfigId((prev) =>
-          configs.some((c) => c.id === prev) ? prev : configs[0].id
-        );
+        if (configs && configs.length > 0) {
+          setSelectedConfigId((prev) =>
+            configs.some((c) => c.id === prev) ? prev : configs[0].id
+          );
+        }
+      } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') return;
+        setErrorMessage(extractApiError(err, 'Unable to load repository documentation.').message);
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
-    } catch (err) {
-      setErrorMessage(extractApiError(err, 'Unable to load repository documentation.').message);
-    } finally {
-      setLoading(false);
-    }
-  }, [repositoryId]);
+    },
+    [repositoryId]
+  );
 
   useEffect(() => {
-    loadInitial();
+    const controller = new AbortController();
+    loadInitial({ signal: controller.signal });
+    return () => controller.abort();
   }, [loadInitial]);
 
   const selectedConfig = useMemo(

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { AuthProvider } from './context/AuthContext';
@@ -5,18 +6,27 @@ import { ThemeProvider } from './context/ThemeContext';
 import { AiSessionProvider } from './context/AiSessionContext';
 import ProtectedRoute from './components/auth/ProtectedRoute';
 import MainLayout from './layouts/MainLayout';
-import LandingPage from './pages/LandingPage';
-import SampleWorkspacePage from './pages/SampleWorkspacePage';
-import DocumentationPage from './pages/DocumentationPage';
-import SignInPage from './pages/SignInPage';
-import RegisterPage from './pages/RegisterPage';
-import ForgotPasswordPage from './pages/ForgotPasswordPage';
-import ProfilePage from './pages/ProfilePage';
-import DashboardPage from './pages/DashboardPage';
-import RepositoryDetailPage from './pages/RepositoryDetailPage';
-import AiSettingsPage from './pages/AiSettingsPage';
-import AiChatPage from './pages/AiChatPage';
-import NotFoundPage from './pages/NotFoundPage';
+
+const LandingPage = lazy(() => import('./pages/LandingPage'));
+const SampleWorkspacePage = lazy(() => import('./pages/SampleWorkspacePage'));
+const DocumentationPage = lazy(() => import('./pages/DocumentationPage'));
+const SignInPage = lazy(() => import('./pages/SignInPage'));
+const RegisterPage = lazy(() => import('./pages/RegisterPage'));
+const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage'));
+const ProfilePage = lazy(() => import('./pages/ProfilePage'));
+const DashboardPage = lazy(() => import('./pages/DashboardPage'));
+const RepositoryDetailPage = lazy(() => import('./pages/RepositoryDetailPage'));
+const AiSettingsPage = lazy(() => import('./pages/AiSettingsPage'));
+const AiChatPage = lazy(() => import('./pages/AiChatPage'));
+const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="flex min-h-[60vh] items-center justify-center">
+      <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-700 border-t-cyan-400" />
+    </div>
+  );
+}
 
 export default function App() {
   return (
@@ -25,7 +35,8 @@ export default function App() {
         <AuthProvider>
       <AiSessionProvider>
         <BrowserRouter>
-          <Routes>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <Routes>
             <Route element={<MainLayout />}>
               <Route path="/" element={<LandingPage />} />
               <Route path="/docs" element={<DocumentationPage />} />
@@ -78,7 +89,8 @@ export default function App() {
                 }
               />
             </Route>
-          </Routes>
+            </Routes>
+          </Suspense>
         </BrowserRouter>
       </AiSessionProvider>
     </AuthProvider>

@@ -61,8 +61,7 @@ public class DocumentationContextBuilder {
             DocumentationCategory category
     ) {
         List<RepositoryFileSummaryResponse> summaries = repositoryFileRepository
-                .findFileSummariesByRepositoryId(repository.getId(), PageRequest.of(0, 300))
-                .getContent();
+                .findFileSummariesListByRepositoryId(repository.getId(), PageRequest.of(0, 300));
 
         Optional<AnalysisRun> latestRunOpt = analysisRunRepository
                 .findFirstByRepositoryIdAndStatusInOrderByStartedAtDesc(
@@ -72,17 +71,17 @@ public class DocumentationContextBuilder {
 
         UUID analysisRunId = latestRunOpt.map(AnalysisRun::getId).orElse(null);
         List<AnalyzedJavaFile> analyzedFiles = analysisRunId != null
-                ? analyzedJavaFileRepository.findByAnalysisRunIdOrderByFilePathAsc(
-                        analysisRunId, PageRequest.of(0, 250)).getContent()
+                ? analyzedJavaFileRepository.findTopByAnalysisRunIdOrderByFilePathAsc(
+                        analysisRunId, PageRequest.of(0, 250))
                 : List.of();
         List<CodeSymbol> symbols = analysisRunId != null
-                ? codeSymbolRepository.searchSymbols(
-                        analysisRunId, null, null, PageRequest.of(0, 300)).getContent()
+                ? codeSymbolRepository.findSymbolsForDocumentation(
+                        analysisRunId, PageRequest.of(0, 300))
                 : List.of();
         List<CodeRelationship> relationships = analysisRunId != null
                 ? codeRelationshipRepository
-                        .findByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(
-                                analysisRunId, PageRequest.of(0, 150)).getContent()
+                        .findTopByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(
+                                analysisRunId, PageRequest.of(0, 150))
                 : List.of();
 
         // Map repositoryFileId -> matched AST symbols

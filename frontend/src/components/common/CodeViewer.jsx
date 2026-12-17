@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, FileCode2, FileWarning } from 'lucide-react';
 import Badge from './Badge';
-import { countLines, formatBytes } from '../../utils/formatters';
+import { formatBytes } from '../../utils/formatters';
 import { getTokenClassName, tokenizeSourceLines } from '../../utils/syntaxHighlighter';
+
+const LINE_HEIGHT_PX = 24;
+const VIRTUALIZATION_THRESHOLD = 150;
+const OVERSCAN_LINES = 25;
 
 function isLikelyBinaryContent(content) {
   if (!content) return false;
@@ -24,7 +28,10 @@ export default function CodeViewer({
   emptyDescription = 'Select a file from the explorer to inspect its source code.',
 }) {
   const [copied, setCopied] = useState(false);
-  const highlightedRowRef = useRef(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
+  const scrollContainerRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   const tokenizedLines = useMemo(() => {
     if (content == null || content === '' || isLikelyBinaryContent(content)) {
@@ -33,21 +40,61 @@ export default function CodeViewer({
     return tokenizeSourceLines(content, language, extension);
   }, [content, language, extension]);
 
+  const totalLineCount = tokenizedLines.length;
+  const useVirtualization = totalLineCount > VIRTUALIZATION_THRESHOLD;
+
   useEffect(() => {
-    if (highlightLine && highlightedRowRef.current) {
-      highlightedRowRef.current.scrollIntoView({
-        block: 'center',
-        behavior: 'smooth',
-      });
+    const container = scrollContainerRef.current;
+    if (!container) return undefined;
+
+    const updateHeight = () => {
+      setViewportHeight(container.clientHeight || 640);
+    };
+    updateHeight();
+
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
     }
-  }, [filePath, highlightLine, tokenizedLines.length]);
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [filePath, totalLineCount]);
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    if (highlightLine && highlightLine > 0) {
+      const targetOffset = Math.max(0, (highlightLine - 1) * LINE_HEIGHT_PX - container.clientHeight / 2);
+      container.scrollTo({ top: targetOffset, behavior: 'smooth' });
+    } else {
+      container.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [filePath, highlightLine, totalLineCount]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleScroll = (event) => {
+    if (!useVirtualization) return;
+    setScrollTop(event.currentTarget.scrollTop);
+  };
 
   const handleCopy = async () => {
     if (!content) return;
     try {
       await navigator.clipboard.writeText(content);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
     } catch {
       setCopied(false);
     }
@@ -111,7 +158,7 @@ export default function CodeViewer({
           {fileSize != null && (
             <span className="font-mono text-[11px] text-slate-500">{formatBytes(fileSize)}</span>
           )}
-          <span className="font-mono text-[11px] text-slate-500">{countLines(content)} lines</span>
+          <span className="font-mono text-[11px] text-slate-500">{totalLineCount} lines</span>
           {!isBinary && !isEmptyFile && (
             <button
               type="button"
@@ -146,47 +193,70 @@ export default function CodeViewer({
           <p className="mt-1 text-xs text-slate-500">This file has 0 bytes.</p>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto overscroll-contain bg-atlas-bg p-3 sm:p-4">
-          <div className="min-w-max font-mono text-xs leading-6">
-            {tokenizedLines.map((tokens, index) => {
-              const lineNumber = index + 1;
-              const isHighlighted =
-                highlightLine != null &&
-                (highlightEndLine && highlightEndLine >= highlightLine
-                  ? lineNumber >= highlightLine && lineNumber <= highlightEndLine
-                  : lineNumber === highlightLine);
-              const isPrimaryTarget = highlightLine === lineNumber;
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="min-h-0 flex-1 overflow-auto overscroll-contain bg-atlas-bg p-3 sm:p-4"
+        >
+          {(() => {
+            const visibleStart = useVirtualization
+              ? Math.max(0, Math.floor(scrollTop / LINE_HEIGHT_PX) - OVERSCAN_LINES)
+              : 0;
+            const visibleEnd = useVirtualization
+              ? Math.min(
+                  totalLineCount,
+                  Math.ceil((scrollTop + viewportHeight) / LINE_HEIGHT_PX) + OVERSCAN_LINES
+                )
+              : totalLineCount;
+            const topPadPx = visibleStart * LINE_HEIGHT_PX;
+            const totalHeightPx = totalLineCount * LINE_HEIGHT_PX;
 
-              return (
-                <div
-                  key={lineNumber}
-                  ref={isPrimaryTarget ? highlightedRowRef : undefined}
-                  className={`flex gap-4 rounded-r px-2 transition-colors ${
-                    isHighlighted
-                      ? 'border-l-2 border-cyan-400 bg-cyan-500/12 ring-1 ring-inset ring-cyan-500/25'
-                      : 'border-l-2 border-transparent hover:bg-slate-900/60'
-                  }`}
-                >
-                  <span
-                    className={`w-9 shrink-0 select-none text-right ${
-                      isHighlighted ? 'font-semibold text-cyan-300' : 'text-slate-600'
-                    }`}
-                  >
-                    {lineNumber}
-                  </span>
-                  <code className="whitespace-pre">
-                    {tokens.length === 0
-                      ? ' '
-                      : tokens.map((tok, tokIdx) => (
-                          <span key={tokIdx} className={getTokenClassName(tok.type)}>
-                            {tok.text}
-                          </span>
-                        ))}
-                  </code>
+            return (
+              <div
+                className="relative min-w-max font-mono text-xs leading-6"
+                style={useVirtualization ? { height: `${totalHeightPx}px` } : undefined}
+              >
+                <div style={useVirtualization ? { transform: `translateY(${topPadPx}px)` } : undefined}>
+                  {tokenizedLines.slice(visibleStart, visibleEnd).map((tokens, sliceIdx) => {
+                    const lineNumber = visibleStart + sliceIdx + 1;
+                    const isHighlighted =
+                      highlightLine != null &&
+                      (highlightEndLine && highlightEndLine >= highlightLine
+                        ? lineNumber >= highlightLine && lineNumber <= highlightEndLine
+                        : lineNumber === highlightLine);
+
+                    return (
+                      <div
+                        key={lineNumber}
+                        className={`flex h-6 gap-4 rounded-r px-2 transition-colors ${
+                          isHighlighted
+                            ? 'border-l-2 border-cyan-400 bg-cyan-500/12 ring-1 ring-inset ring-cyan-500/25'
+                            : 'border-l-2 border-transparent hover:bg-slate-900/60'
+                        }`}
+                      >
+                        <span
+                          className={`w-9 shrink-0 select-none text-right ${
+                            isHighlighted ? 'font-semibold text-cyan-300' : 'text-slate-600'
+                          }`}
+                        >
+                          {lineNumber}
+                        </span>
+                        <code className="whitespace-pre">
+                          {tokens.length === 0
+                            ? ' '
+                            : tokens.map((tok, tokIdx) => (
+                                <span key={tokIdx} className={getTokenClassName(tok.type)}>
+                                  {tok.text}
+                                </span>
+                              ))}
+                        </code>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

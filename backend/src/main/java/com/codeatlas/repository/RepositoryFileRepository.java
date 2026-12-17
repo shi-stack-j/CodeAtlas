@@ -1,5 +1,6 @@
 package com.codeatlas.repository;
 
+import com.codeatlas.dto.RepositoryFileDetailResponse;
 import com.codeatlas.dto.RepositoryFileSummaryResponse;
 import com.codeatlas.entity.RepositoryFile;
 import org.springframework.data.domain.Page;
@@ -28,6 +29,35 @@ public interface RepositoryFileRepository extends JpaRepository<RepositoryFile, 
             Pageable pageable
     );
 
+    @Query("""
+            SELECT new com.codeatlas.dto.RepositoryFileSummaryResponse(
+                f.id, f.filePath, f.fileName, f.fileExtension, f.detectedLanguage, f.fileSize, f.blobSha
+            )
+            FROM RepositoryFile f
+            WHERE f.repository.id = :repositoryId
+            ORDER BY f.filePath ASC
+            """)
+    List<RepositoryFileSummaryResponse> findFileSummariesListByRepositoryId(
+            @Param("repositoryId") UUID repositoryId,
+            Pageable pageable
+    );
+
+    @Query("""
+            SELECT new com.codeatlas.dto.RepositoryFileDetailResponse(
+                f.id, f.repository.id, f.filePath, f.fileName, f.fileExtension,
+                f.detectedLanguage, f.fileSize, f.blobSha, f.fileContent, f.createdAt, f.updatedAt
+            )
+            FROM RepositoryFile f
+            WHERE f.id = :fileId
+              AND f.repository.id = :repositoryId
+              AND f.repository.user.id = :userId
+            """)
+    Optional<RepositoryFileDetailResponse> findOwnedFileDetail(
+            @Param("fileId") UUID fileId,
+            @Param("repositoryId") UUID repositoryId,
+            @Param("userId") UUID userId
+    );
+
     List<RepositoryFile> findAllByRepositoryIdAndFileExtensionIgnoreCaseOrderByFilePathAsc(
             UUID repositoryId,
             String fileExtension
@@ -52,6 +82,8 @@ public interface RepositoryFileRepository extends JpaRepository<RepositoryFile, 
     );
 
     List<RepositoryFile> findAllByRepositoryIdAndIdIn(UUID repositoryId, Collection<UUID> ids);
+
+    void deleteByRepositoryId(UUID repositoryId);
 
     long countByRepositoryId(UUID repositoryId);
 }

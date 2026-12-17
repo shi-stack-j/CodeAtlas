@@ -1,5 +1,6 @@
 package com.codeatlas.service;
 
+import com.codeatlas.cache.AuthPrincipalCache;
 import com.codeatlas.dto.AuthResponse;
 import com.codeatlas.dto.ForgotPasswordRequest;
 import com.codeatlas.dto.ForgotPasswordTotpVerifyRequest;
@@ -73,6 +74,7 @@ public class AuthService {
     private final TotpEncryptionService totpEncryptionService;
     private final TotpAccountService totpAccountService;
     private final RecoveryCodeService recoveryCodeService;
+    private final AuthPrincipalCache authPrincipalCache;
     private final long refreshExpirationMs;
     private final long resetTokenExpirySeconds;
     private final long pendingTotpExpirySeconds;
@@ -92,6 +94,7 @@ public class AuthService {
             TotpEncryptionService totpEncryptionService,
             TotpAccountService totpAccountService,
             RecoveryCodeService recoveryCodeService,
+            AuthPrincipalCache authPrincipalCache,
             @Value("${app.jwt.refresh-expiration-ms:604800000}") long refreshExpirationMs,
             @Value("${app.password-reset.token-expiry-seconds:600}") long resetTokenExpirySeconds,
             @Value("${app.totp.pending-registration-expiry-seconds:600}") long pendingTotpExpirySeconds,
@@ -110,6 +113,7 @@ public class AuthService {
         this.totpEncryptionService = totpEncryptionService;
         this.totpAccountService = totpAccountService;
         this.recoveryCodeService = recoveryCodeService;
+        this.authPrincipalCache = authPrincipalCache;
         this.refreshExpirationMs = refreshExpirationMs;
         this.resetTokenExpirySeconds = Math.max(120L, resetTokenExpirySeconds);
         this.pendingTotpExpirySeconds = Math.max(120L, pendingTotpExpirySeconds);
@@ -447,6 +451,7 @@ public class AuthService {
         userRepository.saveAndFlush(user);
 
         refreshTokenRepository.revokeAllActiveByUserId(user.getId());
+        authPrincipalCache.evict(user.getId());
         emailOtpService.invalidateActiveChallenges(user.getEmail(), OtpPurpose.PASSWORD_RESET);
     }
 

@@ -5,6 +5,7 @@ import jakarta.servlet.DispatcherType;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -31,17 +32,26 @@ public class SecurityConfig {
     private final RestAuthenticationEntryPoint authenticationEntryPoint;
     private final RestAccessDeniedHandler accessDeniedHandler;
     private final List<String> allowedOrigins;
+    private final String dbUrl;
+    private final boolean cookieSecure;
+    private final Environment env;
 
     public SecurityConfig(
             JwtAuthenticationFilter jwtAuthenticationFilter,
             RestAuthenticationEntryPoint authenticationEntryPoint,
             RestAccessDeniedHandler accessDeniedHandler,
-            @Value("${app.cors.allowed-origins:http://localhost:5173}") List<String> allowedOrigins
+            @Value("${app.cors.allowed-origins:http://localhost:5173}") List<String> allowedOrigins,
+            @Value("${spring.datasource.url}") String dbUrl,
+            @Value("${app.cookie.secure:true}") boolean cookieSecure,
+            Environment env
     ) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
         this.authenticationEntryPoint = authenticationEntryPoint;
         this.accessDeniedHandler = accessDeniedHandler;
         this.allowedOrigins = allowedOrigins;
+        this.dbUrl = dbUrl;
+        this.cookieSecure = cookieSecure;
+        this.env = env;
     }
 
     @Bean
@@ -100,13 +110,32 @@ public class SecurityConfig {
     }
 
     @PostConstruct
-    public void validateAllowedOrigins() {
+    public void validateSecurityConfiguration() {
         if (allowedOrigins == null || allowedOrigins.isEmpty()) {
             throw new IllegalStateException("CORS_ALLOWED_ORIGINS must be configured with at least one origin");
         }
         for (String origin : allowedOrigins) {
+            if ("*".equals(origin)) {
+                throw new IllegalStateException("Wildcard CORS origin '*' is not allowed when allowCredentials is true. Specify explicit origins.");
+            }
             if (!origin.startsWith("http://") && !origin.startsWith("https://")) {
                 throw new IllegalStateException("CORS_ALLOWED_ORIGINS must contain valid URLs starting with http:// or https://");
+            }
+        }
+
+        boolean isTestProfile = List.of(env.getActiveProfiles()).contains("test");
+        if (!isTestProfile) {
+            if (!cookieSecure) {
+                throw new IllegalStateException("app.cookie.secure must be true in production to protect refresh tokens. Set COOKIE_SECURE=true.");
+            }
+            if (dbUrl == null || dbUrl.isBlank()) {
+                throw new IllegalStateException("DB_URL must be configured in production.");
+            }
+            if (dbUrl.contains("useSSL=false")) {
+                throw new IllegalStateException("Insecure database connection (useSSL=false) is prohibited in production. TiDB Cloud requires TLS.");
+            }
+            if (dbUrl.contains("localhost") || dbUrl.contains("127.0.0.1")) {
+                throw new IllegalStateException("Production DB_URL cannot point to localhost. Use the TiDB Cloud connection string.");
             }
         }
     }

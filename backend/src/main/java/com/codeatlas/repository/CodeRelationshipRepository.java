@@ -20,6 +20,16 @@ public interface CodeRelationshipRepository extends JpaRepository<CodeRelationsh
     @Query("""
             SELECT r FROM CodeRelationship r
             WHERE r.analysisRun.id = :analysisRunId
+            ORDER BY r.sourceSymbol ASC, r.relationshipType ASC, r.targetName ASC
+            """)
+    List<CodeRelationship> findTopByAnalysisRunIdOrderBySourceSymbolAscRelationshipTypeAscTargetNameAsc(
+            @Param("analysisRunId") UUID analysisRunId,
+            Pageable pageable
+    );
+
+    @Query("""
+            SELECT r FROM CodeRelationship r
+            WHERE r.analysisRun.id = :analysisRunId
               AND (
                 LOWER(r.sourceSymbol) LIKE LOWER(CONCAT('%', :term, '%'))
                 OR LOWER(r.targetName) LIKE LOWER(CONCAT('%', :term, '%'))

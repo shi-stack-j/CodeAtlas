@@ -1,5 +1,6 @@
 package com.codeatlas.service;
 
+import com.codeatlas.cache.AuthPrincipalCache;
 import com.codeatlas.dto.ChangePasswordRequest;
 import com.codeatlas.dto.UpdateProfileRequest;
 import com.codeatlas.dto.UserResponse;
@@ -23,21 +24,24 @@ public class UserService {
     private final UserRepository userRepository;
     private final RefreshTokenRepository refreshTokenRepository;
     private final PasswordEncoder passwordEncoder;
+    private final AuthPrincipalCache authPrincipalCache;
 
     public UserService(
             UserRepository userRepository,
             RefreshTokenRepository refreshTokenRepository,
-            PasswordEncoder passwordEncoder
+            PasswordEncoder passwordEncoder,
+            AuthPrincipalCache authPrincipalCache
     ) {
         this.userRepository = userRepository;
         this.refreshTokenRepository = refreshTokenRepository;
         this.passwordEncoder = passwordEncoder;
+        this.authPrincipalCache = authPrincipalCache;
     }
 
     @Transactional(readOnly = true)
     public UserResponse getCurrentUser(UUID userId) {
-        User user = findActiveUser(userId);
-        return UserResponse.from(user);
+        return userRepository.findUserProfileById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("Authenticated user account was not found"));
     }
 
     @Transactional
@@ -45,6 +49,7 @@ public class UserService {
         User user = findActiveUser(userId);
         user.setName(request.name());
         User saved = userRepository.save(user);
+        authPrincipalCache.evict(userId);
         return UserResponse.from(saved);
     }
 
@@ -68,6 +73,7 @@ public class UserService {
         userRepository.saveAndFlush(user);
 
         refreshTokenRepository.revokeAllActiveByUserId(user.getId());
+        authPrincipalCache.evict(user.getId());
     }
 
     private User findActiveUser(UUID userId) {

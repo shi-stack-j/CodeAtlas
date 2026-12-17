@@ -64,21 +64,27 @@ export default function DashboardPage() {
   }, []);
 
   const loadRepositories = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, signal } = {}) => {
       try {
         if (!silent) {
           setLoading(true);
           setErrorMessage('');
         }
-        const data = await listRepositories();
+        const data = await listRepositories({ signal });
+        if (signal?.aborted) return [];
         applyRepositorySnapshot(data);
+        return data;
       } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
+          return null;
+        }
         if (!silent) {
           const parsed = extractApiError(err, 'Unable to load connected repositories.');
           setErrorMessage(parsed.message);
         }
+        return null;
       } finally {
-        if (!silent) {
+        if (!silent && !signal?.aborted) {
           setLoading(false);
         }
       }
@@ -87,7 +93,9 @@ export default function DashboardPage() {
   );
 
   useEffect(() => {
-    loadRepositories();
+    const controller = new AbortController();
+    loadRepositories({ signal: controller.signal });
+    return () => controller.abort();
   }, [loadRepositories]);
 
   const hasProcessingRepo = repositories.some((repo) => repo.status === 'PROCESSING');
@@ -95,11 +103,31 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!hasProcessingRepo) return undefined;
 
-    const timerId = setInterval(() => {
-      loadRepositories({ silent: true });
-    }, POLL_INTERVAL_MS);
+    let active = true;
+    let timerId = null;
+    let pollController = null;
 
-    return () => clearInterval(timerId);
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = setTimeout(async () => {
+        if (!active) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        pollController = new AbortController();
+        await loadRepositories({ silent: true, signal: pollController.signal });
+        scheduleNext();
+      }, POLL_INTERVAL_MS);
+    };
+
+    scheduleNext();
+
+    return () => {
+      active = false;
+      if (timerId) clearTimeout(timerId);
+      pollController?.abort();
+    };
   }, [hasProcessingRepo, loadRepositories]);
 
   const stats = useMemo(() => {
@@ -117,6 +145,19 @@ export default function DashboardPage() {
     }
     setRepositories((prev) => [newRepo, ...prev.filter((r) => r.id !== newRepo.id)]);
   };
+
+  const handleReconcileTimeout = useCallback(
+    async (submittedUrl) => {
+      const match = /github\.com\/([^/\s]+)\/([^/?#\s]+)/i.exec(submittedUrl || '');
+      const targetFullName = match
+        ? `${match[1]}/${match[2].replace(/\.git$/i, '')}`.toLowerCase()
+        : null;
+      const latest = await loadRepositories({ silent: true });
+      if (!Array.isArray(latest) || !targetFullName) return null;
+      return latest.find((r) => r.fullName?.toLowerCase() === targetFullName) || null;
+    },
+    [loadRepositories]
+  );
 
   const handleDelete = async (repositoryId) => {
     try {
@@ -214,7 +255,11 @@ export default function DashboardPage() {
 
       {/* Connect Form */}
       <div className="mt-6">
-        <ConnectRepositoryForm onConnected={handleConnected} initialUrl={initialRepoUrl} />
+        <ConnectRepositoryForm
+          onConnected={handleConnected}
+          onReconcileTimeout={handleReconcileTimeout}
+          initialUrl={initialRepoUrl}
+        />
       </div>
 
       {/* Repository Grid */}

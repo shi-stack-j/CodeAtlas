@@ -41,6 +41,7 @@ public class AiConversationService {
 
     static final String DEFAULT_CONVERSATION_TITLE = "New Chat";
     static final int MAX_CONTEXT_MESSAGES = 20;
+    private static final int MAX_HISTORY_CHARS = 16000;
     private static final long SSE_TIMEOUT_MS = 180_000L;
     private static final TypeReference<List<AiSourceCitation>> CITATION_LIST_TYPE = new TypeReference<>() {};
 
@@ -90,32 +91,37 @@ public class AiConversationService {
 
     @Transactional(readOnly = true)
     public List<AiRepositorySummaryResponse> listUserRepositories(UUID userId) {
-        return codeRepositoryRepository.findAllByUserIdOrderByCreatedAtDesc(userId)
-                .stream()
-                .map(repo -> {
-                    AnalysisStatus analysisStatus = analysisRunRepository
-                            .findFirstByRepositoryIdOrderByStartedAtDesc(repo.getId())
-                            .map(AnalysisRun::getStatus)
-                            .orElse(null);
-                    return new AiRepositorySummaryResponse(
-                            repo.getId(),
-                            repo.getName(),
-                            repo.getFullName(),
-                            repo.getPrimaryLanguage(),
-                            repo.getDefaultBranch(),
-                            repo.getStatus(),
-                            repo.getFileCount(),
-                            analysisStatus,
-                            repo.getLastSynchronizedAt()
-                    );
-                })
+        List<CodeRepository> repos = codeRepositoryRepository.findAllByUserIdOrderByCreatedAtDesc(userId);
+        if (repos.isEmpty()) {
+            return List.of();
+        }
+        List<UUID> repoIds = repos.stream().map(CodeRepository::getId).toList();
+        Map<UUID, AnalysisStatus> latestStatuses = new HashMap<>();
+        for (AnalysisRunRepository.LatestAnalysisStatusProjection row :
+                analysisRunRepository.findLatestStatusesForRepositories(repoIds)) {
+            latestStatuses.putIfAbsent(row.repositoryId(), row.status());
+        }
+        return repos.stream()
+                .map(repo -> new AiRepositorySummaryResponse(
+                        repo.getId(),
+                        repo.getName(),
+                        repo.getFullName(),
+                        repo.getPrimaryLanguage(),
+                        repo.getDefaultBranch(),
+                        repo.getStatus(),
+                        repo.getFileCount(),
+                        latestStatuses.get(repo.getId()),
+                        repo.getLastSynchronizedAt()
+                ))
                 .toList();
     }
 
     @Transactional
     public AiConversationResponse createConversation(UUID userId, CreateConversationRequest request) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("Authenticated user account was not found"));
+        if (!userRepository.existsById(userId)) {
+            throw new ResourceNotFoundException("Authenticated user account was not found");
+        }
+        User user = userRepository.getReferenceById(userId);
 
         UUID requestedConfigId = request != null ? request.configurationId() : null;
         AiProviderId requestedProviderId = request != null ? request.providerId() : null;
@@ -145,8 +151,8 @@ public class AiConversationService {
     @Transactional(readOnly = true)
     public List<AiConversationResponse> listConversations(UUID userId) {
         Map<UUID, String> repoNames = new HashMap<>();
-        for (CodeRepository repo : codeRepositoryRepository.findAllByUserIdOrderByCreatedAtDesc(userId)) {
-            repoNames.put(repo.getId(), repo.getFullName());
+        for (CodeRepositoryRepository.RepoNameProjection repo : codeRepositoryRepository.findRepoNamesByUserId(userId)) {
+            repoNames.put(repo.id(), repo.fullName());
         }
         return conversationRepository.findAllByUserIdOrderByUpdatedAtDesc(userId)
                 .stream()
@@ -230,6 +236,7 @@ public class AiConversationService {
                 conversationId,
                 turn.configurationId(),
                 turn.effectiveRepositoryId(),
+                turn.repoFullName(),
                 turn.provider().getProviderId(),
                 result.modelId(),
                 result.content(),
@@ -315,6 +322,7 @@ public class AiConversationService {
                                     conversationId,
                                     turn.configurationId(),
                                     turn.effectiveRepositoryId(),
+                                    turn.repoFullName(),
                                     turn.provider().getProviderId(),
                                     turn.modelId(),
                                     finalContent,
@@ -375,16 +383,25 @@ public class AiConversationService {
                     : null;
             String apiKey = resolveApiKey(config, provider, request.sessionApiKey());
 
-            // Load recent completed history BEFORE inserting the current user message
+            // Load recent completed history BEFORE inserting the current user message (bounded by MAX_HISTORY_CHARS)
             List<AiMessage> recentReversed = messageRepository.findByConversationIdAndStatusOrderByCreatedAtDesc(
                     conversationId,
                     AiMessageStatus.COMPLETED,
                     PageRequest.of(0, MAX_CONTEXT_MESSAGES - 1)
             );
-            List<AiProvider.ChatMessageInput> priorHistory = new ArrayList<>(recentReversed.size());
-            for (int i = recentReversed.size() - 1; i >= 0; i--) {
-                AiMessage msg = recentReversed.get(i);
-                priorHistory.add(new AiProvider.ChatMessageInput(toProviderRole(msg.getRole()), msg.getContent()));
+            List<AiProvider.ChatMessageInput> boundedNewestFirst = new ArrayList<>(recentReversed.size());
+            int historyChars = 0;
+            for (AiMessage msg : recentReversed) {
+                String msgContent = msg.getContent() != null ? msg.getContent() : "";
+                if (boundedNewestFirst.size() >= 2 && historyChars + msgContent.length() > MAX_HISTORY_CHARS) {
+                    break;
+                }
+                boundedNewestFirst.add(new AiProvider.ChatMessageInput(toProviderRole(msg.getRole()), msgContent));
+                historyChars += msgContent.length();
+            }
+            List<AiProvider.ChatMessageInput> priorHistory = new ArrayList<>(boundedNewestFirst.size());
+            for (int i = boundedNewestFirst.size() - 1; i >= 0; i--) {
+                priorHistory.add(boundedNewestFirst.get(i));
             }
 
             Instant now = Instant.now();
@@ -415,6 +432,7 @@ public class AiConversationService {
                     toMessageResponse(savedUserMessage),
                     config.getId(),
                     effectiveRepoId,
+                    repoFullName,
                     trimmedContent,
                     provider,
                     config.getSelectedModelId(),
@@ -452,6 +470,7 @@ public class AiConversationService {
             UUID conversationId,
             UUID configurationId,
             UUID repositoryId,
+            String repoFullName,
             AiProviderId providerId,
             String modelId,
             String content,
@@ -481,8 +500,12 @@ public class AiConversationService {
             conversation.setUpdatedAt(now);
             AiConversation savedConversation = conversationRepository.save(conversation);
 
+            String resolvedRepoName = (Objects.equals(savedConversation.getRepositoryId(), repositoryId))
+                    ? repoFullName
+                    : lookupRepoFullName(userId, savedConversation.getRepositoryId());
+
             return new PersistedAssistantTurn(
-                    toConversationResponse(savedConversation, lookupRepoFullName(userId, savedConversation.getRepositoryId())),
+                    toConversationResponse(savedConversation, resolvedRepoName),
                     toMessageResponse(savedAssistant)
             );
         });
@@ -725,6 +748,7 @@ public class AiConversationService {
             AiMessageResponse userMessage,
             UUID configurationId,
             UUID effectiveRepositoryId,
+            String repoFullName,
             String trimmedContent,
             AiProvider provider,
             String modelId,

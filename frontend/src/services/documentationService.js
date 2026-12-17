@@ -1,7 +1,7 @@
 import apiClient from './apiClient';
 
-export async function listRepositoryDocuments(repositoryId) {
-  const response = await apiClient.get(`/api/v1/repositories/${repositoryId}/documents`);
+export async function listRepositoryDocuments(repositoryId, { signal } = {}) {
+  const response = await apiClient.get(`/api/v1/repositories/${repositoryId}/documents`, { signal });
   return response.data;
 }
 

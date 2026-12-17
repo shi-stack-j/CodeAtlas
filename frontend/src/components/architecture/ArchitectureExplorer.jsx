@@ -36,6 +36,7 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
 
   const [layoutMode, setLayoutMode] = useState('package');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [visibleNodeTypes, setVisibleNodeTypes] = useState(
     () => new Set(GRAPH_NODE_TYPES)
   );
@@ -47,13 +48,27 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
   const [inspectorWidth, setInspectorWidth] = useState(340);
 
   const resizingRef = useRef(false);
+  const resizeRafRef = useRef(null);
+  const pendingWidthRef = useRef(340);
 
-  // Cleanly resize right inspector on desktop without moving canvas scroll
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Cleanly resize right inspector on desktop at rAF cadence without leaking body styles
   useEffect(() => {
     const handleMouseMove = (event) => {
       if (!resizingRef.current) return;
-      const nextWidth = Math.min(480, Math.max(280, window.innerWidth - event.clientX));
-      setInspectorWidth(nextWidth);
+      pendingWidthRef.current = Math.min(480, Math.max(280, window.innerWidth - event.clientX));
+      if (resizeRafRef.current == null) {
+        resizeRafRef.current = requestAnimationFrame(() => {
+          resizeRafRef.current = null;
+          setInspectorWidth(pendingWidthRef.current);
+        });
+      }
     };
     const handleMouseUp = () => {
       if (resizingRef.current) {
@@ -67,6 +82,11 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      if (resizeRafRef.current != null) {
+        cancelAnimationFrame(resizeRafRef.current);
+      }
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
     };
   }, []);
 
@@ -103,7 +123,7 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
 
   // Dynamically re-pack visible nodes whenever filters or layout mode change
   const filteredData = useMemo(() => {
-    const normalizedSearch = searchQuery.trim().toLowerCase();
+    const normalizedSearch = debouncedSearchQuery.trim().toLowerCase();
 
     const matchingRecords = (rawGraph.nodeRecords || []).filter((record) => {
       if (!visibleNodeTypes.has(record.symbolType)) {
@@ -135,7 +155,7 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
       typeCount: matchingRecords.length,
       edges,
     };
-  }, [rawGraph, searchQuery, visibleNodeTypes, visibleRelationshipTypes, layoutMode]);
+  }, [rawGraph, debouncedSearchQuery, visibleNodeTypes, visibleRelationshipTypes, layoutMode]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(filteredData.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(filteredData.edges);
@@ -224,7 +244,45 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
     );
   }, [filteredData, selectedNodeId, isLight, setNodes, setEdges]);
 
-  // Fit graph nicely on initial mount or layout switch
+  const handleNodeClick = useCallback((_, node) => {
+    if (node.type === 'architectureNode') {
+      setSelectedNodeId(node.id);
+      setInspectorOpen(true);
+    }
+  }, []);
+
+  const handlePaneClick = useCallback(() => {
+    setSelectedNodeId(null);
+  }, []);
+
+  const proOptions = useMemo(() => ({ hideAttribution: true }), []);
+
+  const miniMapStyle = useMemo(
+    () => ({
+      width: 164,
+      height: 108,
+      backgroundColor: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(9, 14, 26, 0.88)',
+      border: `1px solid ${isLight ? '#CBD5E1' : '#1E293B'}`,
+      borderRadius: '10px',
+    }),
+    [isLight]
+  );
+
+  const miniMapNodeColor = useCallback((node) => {
+    if (node.type === 'packageGroup') return 'transparent';
+    return NODE_TYPE_META[node.data?.symbolType]?.accent || '#3B82F6';
+  }, []);
+
+  const handleShowAllRelationships = useCallback(() => {
+    setVisibleRelationshipTypes(new Set(Object.keys(RELATIONSHIP_TYPE_META)));
+  }, []);
+
+  const handleHideAllRelationships = useCallback(() => {
+    setVisibleRelationshipTypes(new Set());
+  }, []);
+
+  const handleClearSelection = useCallback(() => setSelectedNodeId(null), []);
+  const handleToggleInspector = useCallback(() => setInspectorOpen((prev) => !prev), []);
   useEffect(() => {
     if (!rawGraph?.nodeRecords?.length) return undefined;
     const timer = setTimeout(() => {
@@ -335,19 +393,17 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
         onToggleNodeType={handleToggleNodeType}
         visibleRelationshipTypes={visibleRelationshipTypes}
         onToggleRelationshipType={handleToggleRelationshipType}
-        onShowAllRelationships={() =>
-          setVisibleRelationshipTypes(new Set(Object.keys(RELATIONSHIP_TYPE_META)))
-        }
-        onHideAllRelationships={() => setVisibleRelationshipTypes(new Set())}
+        onShowAllRelationships={handleShowAllRelationships}
+        onHideAllRelationships={handleHideAllRelationships}
         layoutMode={layoutMode}
         onChangeLayoutMode={setLayoutMode}
         hasSelection={Boolean(selectedNodeId)}
-        onClearSelection={() => setSelectedNodeId(null)}
+        onClearSelection={handleClearSelection}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onFitView={handleFitView}
         inspectorOpen={inspectorOpen}
-        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onToggleInspector={handleToggleInspector}
         visibleNodeCount={filteredData.typeCount}
         totalNodeCount={(rawGraph.nodeRecords || []).length}
         visibleEdgeCount={filteredData.edges.length}
@@ -375,16 +431,11 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
               colorMode={isLight ? 'light' : 'dark'}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
-              onNodeClick={(_, node) => {
-                if (node.type === 'architectureNode') {
-                  setSelectedNodeId(node.id);
-                  setInspectorOpen(true);
-                }
-              }}
-              onPaneClick={() => setSelectedNodeId(null)}
+              onNodeClick={handleNodeClick}
+              onPaneClick={handlePaneClick}
               minZoom={0.12}
               maxZoom={2}
-              proOptions={{ hideAttribution: true }}
+              proOptions={proOptions}
             >
               <Background
                 variant={BackgroundVariant.Dots}
@@ -397,18 +448,9 @@ function ArchitectureCanvas({ rawGraph, onOpenNodeInCodeExplorer }) {
                 position="bottom-right"
                 pannable
                 zoomable
-                style={{
-                  width: 164,
-                  height: 108,
-                  backgroundColor: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(9, 14, 26, 0.88)',
-                  border: `1px solid ${isLight ? '#CBD5E1' : '#1E293B'}`,
-                  borderRadius: '10px',
-                }}
+                style={miniMapStyle}
                 maskColor={isLight ? 'rgba(226, 232, 240, 0.55)' : 'rgba(2, 6, 23, 0.65)'}
-                nodeColor={(node) => {
-                  if (node.type === 'packageGroup') return 'transparent';
-                  return NODE_TYPE_META[node.data?.symbolType]?.accent || '#3B82F6';
-                }}
+                nodeColor={miniMapNodeColor}
               />
             </ReactFlow>
           )}

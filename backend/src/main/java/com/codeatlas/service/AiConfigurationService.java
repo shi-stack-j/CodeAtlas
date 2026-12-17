@@ -54,8 +54,10 @@ public class AiConfigurationService {
 
     @Transactional
     public AiConfigurationResponse createConfiguration(UUID userId, AiConfigurationRequest request) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("Authenticated user account was not found"));
+        if (!userRepository.existsById(userId)) {
+            throw new ResourceNotFoundException("Authenticated user account was not found");
+        }
+        User user = userRepository.getReferenceById(userId);
 
         AiProvider provider = providerRegistry.getRequired(request.providerId());
 

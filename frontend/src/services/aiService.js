@@ -1,12 +1,12 @@
 import apiClient from './apiClient';
 
-export async function listAiProviders() {
-  const response = await apiClient.get('/api/v1/ai/providers');
+export async function listAiProviders({ signal } = {}) {
+  const response = await apiClient.get('/api/v1/ai/providers', { signal });
   return response.data;
 }
 
-export async function listAiConfigurations() {
-  const response = await apiClient.get('/api/v1/ai/configurations');
+export async function listAiConfigurations({ signal } = {}) {
+  const response = await apiClient.get('/api/v1/ai/configurations', { signal });
   return response.data;
 }
 

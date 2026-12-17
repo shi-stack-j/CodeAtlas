@@ -119,6 +119,7 @@ public class JavaSourceAnalyzer {
     private record ParsedUnit(
             RepositoryFile sourceFile,
             CompilationUnit cu,
+            int lineCount,
             String packageName,
             List<ExtractedImport> imports,
             Map<String, String> explicitImports,
@@ -127,75 +128,53 @@ public class JavaSourceAnalyzer {
     ) {
     }
 
-    public RepositoryAnalysisOutput analyze(List<RepositoryFile> javaFiles) {
-        ParserConfiguration config = new ParserConfiguration()
-                .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
-        JavaParser parser = new JavaParser(config);
+    private record FirstPassOutcome(
+            AnalyzedFileResult failedResult,
+            ParsedUnit parsedUnit,
+            List<String> typeNamesForIndex,
+            Set<String> fqnsForIndex
+    ) {
+    }
 
-        List<AnalyzedFileResult> results = new ArrayList<>();
-        List<ParsedUnit> parsedUnits = new ArrayList<>();
+    private static final ThreadLocal<JavaParser> THREAD_LOCAL_PARSER = ThreadLocal.withInitial(() ->
+            new JavaParser(new ParserConfiguration().setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21))
+    );
+
+    public RepositoryAnalysisOutput analyze(List<RepositoryFile> javaFiles) {
+        if (javaFiles == null || javaFiles.isEmpty()) {
+            return new RepositoryAnalysisOutput(List.of(), List.of());
+        }
+
+        // Pass 1: parse each file safely (concurrently for multi-file repos) while preserving input order
+        List<FirstPassOutcome> firstPass = javaFiles.size() >= 8
+                ? javaFiles.parallelStream().map(this::parseSingleFile).toList()
+                : javaFiles.stream().map(this::parseSingleFile).toList();
+
+        List<AnalyzedFileResult> results = new ArrayList<>(javaFiles.size());
+        List<ParsedUnit> parsedUnits = new ArrayList<>(javaFiles.size());
         Map<String, Set<String>> repoTypesBySimpleName = new HashMap<>();
         Set<String> allRepoFqns = new HashSet<>();
 
-        // Pass 1: parse each file safely and catalog repository type declarations
-        for (RepositoryFile file : javaFiles) {
-            String content = file.getFileContent() != null ? file.getFileContent() : "";
-            int lineCount = countLines(content);
-
-            try {
-                ParseResult<CompilationUnit> parseResult = parser.parse(content);
-                if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
-                    String problemSummary = parseResult.getProblems().stream()
-                            .limit(3)
-                            .map(p -> p.getMessage())
-                            .collect(Collectors.joining("; "));
-                    if (problemSummary.isBlank()) {
-                        problemSummary = "Syntax error while parsing Java source file";
-                    }
-                    results.add(failedFile(file, lineCount, truncate(problemSummary, 1000)));
-                    continue;
-                }
-
-                CompilationUnit cu = parseResult.getResult().get();
-                String packageName = cu.getPackageDeclaration()
-                        .map(pd -> pd.getNameAsString())
-                        .orElse("");
-
-                List<ExtractedImport> imports = new ArrayList<>();
-                Map<String, String> explicitImports = new HashMap<>();
-                Set<String> wildcardImports = new HashSet<>();
-
-                for (ImportDeclaration imp : cu.getImports()) {
-                    String impName = imp.getNameAsString();
-                    boolean isStatic = imp.isStatic();
-                    boolean isAsterisk = imp.isAsterisk();
-                    imports.add(new ExtractedImport(impName, isStatic, isAsterisk));
-
-                    if (!isStatic && !isAsterisk) {
-                        String simple = simpleNameOf(impName);
-                        explicitImports.put(simple, impName);
-                    } else if (!isStatic) {
-                        wildcardImports.add(impName);
-                    }
-                }
-
-                Set<String> localFqns = new HashSet<>();
-                for (TypeDeclaration<?> type : cu.getTypes()) {
-                    registerTypeHierarchy(type, packageName, null, repoTypesBySimpleName, allRepoFqns, localFqns);
-                }
-
-                parsedUnits.add(new ParsedUnit(
-                        file, cu, packageName, imports, explicitImports, wildcardImports, localFqns
-                ));
-            } catch (Throwable ex) {
-                results.add(failedFile(file, lineCount, truncate("Parser failure: " + ex.getMessage(), 1000)));
+        for (FirstPassOutcome outcome : firstPass) {
+            if (outcome.failedResult() != null) {
+                results.add(outcome.failedResult());
+                continue;
             }
+            ParsedUnit unit = outcome.parsedUnit();
+            for (TypeDeclaration<?> type : unit.cu().getTypes()) {
+                registerTypeHierarchy(
+                        type, unit.packageName(), null,
+                        repoTypesBySimpleName, allRepoFqns, unit.localDeclaredFqns()
+                );
+            }
+            parsedUnits.add(unit);
         }
 
-        // Pass 2: extract symbols, Spring annotations, and dependency relationships
+        // Pass 2: extract symbols, Spring annotations, and dependency relationships; release ASTs progressively
         Set<ExtractedRelationship> deduplicatedRelationships = new LinkedHashSet<>();
 
-        for (ParsedUnit unit : parsedUnits) {
+        for (int i = 0; i < parsedUnits.size(); i++) {
+            ParsedUnit unit = parsedUnits.get(i);
             List<ExtractedSymbol> fileSymbols = new ArrayList<>();
             Counters counters = new Counters();
 
@@ -222,7 +201,7 @@ public class JavaSourceAnalyzer {
                     unit.sourceFile().getFilePath(),
                     unit.sourceFile().getFileName(),
                     unit.packageName(),
-                    countLines(unit.sourceFile().getFileContent()),
+                    unit.lineCount(),
                     counters.classes,
                     counters.interfaces,
                     counters.enums,
@@ -235,9 +214,65 @@ public class JavaSourceAnalyzer {
                     null,
                     fileSymbols
             ));
+
+            // Release CompilationUnit AST reference as soon as extraction finishes
+            parsedUnits.set(i, null);
         }
 
         return new RepositoryAnalysisOutput(results, new ArrayList<>(deduplicatedRelationships));
+    }
+
+    private FirstPassOutcome parseSingleFile(RepositoryFile file) {
+        String content = file.getFileContent() != null ? file.getFileContent() : "";
+        int lineCount = countLines(content);
+
+        try {
+            JavaParser parser = THREAD_LOCAL_PARSER.get();
+            ParseResult<CompilationUnit> parseResult = parser.parse(content);
+            if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+                String problemSummary = parseResult.getProblems().stream()
+                        .limit(3)
+                        .map(p -> p.getMessage())
+                        .collect(Collectors.joining("; "));
+                if (problemSummary.isBlank()) {
+                    problemSummary = "Syntax error while parsing Java source file";
+                }
+                return new FirstPassOutcome(failedFile(file, lineCount, truncate(problemSummary, 1000)), null, List.of(), Set.of());
+            }
+
+            CompilationUnit cu = parseResult.getResult().get();
+            String packageName = cu.getPackageDeclaration()
+                    .map(pd -> pd.getNameAsString())
+                    .orElse("");
+
+            List<ExtractedImport> imports = new ArrayList<>();
+            Map<String, String> explicitImports = new HashMap<>();
+            Set<String> wildcardImports = new HashSet<>();
+
+            for (ImportDeclaration imp : cu.getImports()) {
+                String impName = imp.getNameAsString();
+                boolean isStatic = imp.isStatic();
+                boolean isAsterisk = imp.isAsterisk();
+                imports.add(new ExtractedImport(impName, isStatic, isAsterisk));
+
+                if (!isStatic && !isAsterisk) {
+                    String simple = simpleNameOf(impName);
+                    explicitImports.put(simple, impName);
+                } else if (!isStatic) {
+                    wildcardImports.add(impName);
+                }
+            }
+
+            ParsedUnit unit = new ParsedUnit(
+                    file, cu, lineCount, packageName, imports, explicitImports, wildcardImports, new HashSet<>()
+            );
+            return new FirstPassOutcome(null, unit, List.of(), Set.of());
+        } catch (Throwable ex) {
+            return new FirstPassOutcome(
+                    failedFile(file, lineCount, truncate("Parser failure: " + ex.getMessage(), 1000)),
+                    null, List.of(), Set.of()
+            );
+        }
     }
 
     private void registerTypeHierarchy(
@@ -474,18 +509,26 @@ public class JavaSourceAnalyzer {
             Set<String> allRepoFqns,
             Set<ExtractedRelationship> relationships
     ) {
-        // Record local variable declarations for better method-call scope resolution
-        executableNode.findAll(VariableDeclarator.class).forEach(vd ->
-                localScope.putIfAbsent(vd.getNameAsString(), vd.getTypeAsString())
-        );
+        // Single AST walk to gather local variable types, object creations, and method calls
+        List<ObjectCreationExpr> creations = new ArrayList<>();
+        List<MethodCallExpr> calls = new ArrayList<>();
+        executableNode.walk(Node.TreeTraversal.PREORDER, node -> {
+            if (node instanceof VariableDeclarator vd) {
+                localScope.putIfAbsent(vd.getNameAsString(), vd.getTypeAsString());
+            } else if (node instanceof ObjectCreationExpr oce) {
+                creations.add(oce);
+            } else if (node instanceof MethodCallExpr mce) {
+                calls.add(mce);
+            }
+        });
 
-        for (ObjectCreationExpr creation : executableNode.findAll(ObjectCreationExpr.class)) {
+        for (ObjectCreationExpr creation : creations) {
             String rawType = creation.getType().getNameWithScope();
             addTypeRelationship(sourceSymbol, rawType, RelationshipType.OBJECT_CREATION,
                     unit, repoTypesBySimpleName, allRepoFqns, relationships);
         }
 
-        for (MethodCallExpr call : executableNode.findAll(MethodCallExpr.class)) {
+        for (MethodCallExpr call : calls) {
             String methodName = call.getNameAsString();
             Optional<Expression> scopeOpt = call.getScope();
 

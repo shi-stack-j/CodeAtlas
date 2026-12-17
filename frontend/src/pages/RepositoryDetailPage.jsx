@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -18,12 +18,19 @@ import {
 } from 'lucide-react';
 import Badge from '../components/common/Badge';
 import Button from '../components/common/Button';
-import ArchitectureExplorer from '../components/architecture/ArchitectureExplorer';
 import CodeExplorer from '../components/explorer/CodeExplorer';
 import RepositoryAnalysisPanel, {
   ANALYSIS_STATUS_META,
 } from '../components/repositories/RepositoryAnalysisPanel';
 import RepositoryDocumentationPanel from '../components/repositories/RepositoryDocumentationPanel';
+
+const ArchitectureExplorer = lazy(() => import('../components/architecture/ArchitectureExplorer'));
+
+const MAX_CACHED_FILE_DETAILS = 30;
+
+function isAbortError(err) {
+  return err?.name === 'AbortError' || err?.code === 'ERR_CANCELED';
+}
 import { extractApiError } from '../services/authService';
 import {
   getLatestRepositoryAnalysis,
@@ -74,35 +81,49 @@ export default function RepositoryDetailPage() {
   const [analysisError, setAnalysisError] = useState('');
 
   const fileContentCacheRef = useRef(new Map());
-  const inFlightFileIdRef = useRef(null);
+  const wasProcessingRef = useRef(false);
 
-  const loadAllFiles = useCallback(async () => {
-    try {
-      setLoadingFiles(true);
-      setFilesError('');
-      const collected = [];
-      let page = 0;
-      let hasNext = true;
+  const loadAllFiles = useCallback(
+    async ({ signal } = {}) => {
+      try {
+        setLoadingFiles(true);
+        setFilesError('');
+        const firstPage = await listRepositoryFiles(id, { page: 0, size: 100, signal });
+        if (signal?.aborted) return;
 
-      while (hasNext && page < 5) {
-        const res = await listRepositoryFiles(id, { page, size: 100 });
-        if (res?.content?.length) {
-          collected.push(...res.content);
+        const collected = firstPage?.content?.length ? [...firstPage.content] : [];
+        const totalPages = Math.min(firstPage?.totalPages || 1, 5);
+        if (firstPage?.hasNext && totalPages > 1) {
+          const restIndices = [];
+          for (let page = 1; page < totalPages; page += 1) {
+            restIndices.push(page);
+          }
+          const restPages = await Promise.all(
+            restIndices.map((page) => listRepositoryFiles(id, { page, size: 100, signal }))
+          );
+          if (signal?.aborted) return;
+          for (const res of restPages) {
+            if (res?.content?.length) {
+              collected.push(...res.content);
+            }
+          }
         }
-        hasNext = Boolean(res?.hasNext);
-        page += 1;
-      }
 
-      setFiles(collected);
-      if (collected.length > 0) {
-        setSelectedFile((prev) => prev || collected[0]);
+        setFiles(collected);
+        if (collected.length > 0) {
+          setSelectedFile((prev) => prev || collected[0]);
+        }
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) return;
+        setFilesError(extractApiError(err, 'Unable to load repository files.').message);
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingFiles(false);
+        }
       }
-    } catch (err) {
-      setFilesError(extractApiError(err, 'Unable to load repository files.').message);
-    } finally {
-      setLoadingFiles(false);
-    }
-  }, [id]);
+    },
+    [id]
+  );
 
   useEffect(() => {
     if (!files.length) return;
@@ -147,84 +168,146 @@ export default function RepositoryDetailPage() {
 
   useEffect(() => {
     fileContentCacheRef.current.clear();
-    let active = true;
+    wasProcessingRef.current = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
     async function load() {
       try {
         setLoadingRepo(true);
         setRepoError('');
-        const repoData = await getRepository(id);
-        if (!active) return;
+        const repoData = await getRepository(id, { signal });
+        if (signal.aborted) return;
         setRepository(repoData);
       } catch (err) {
-        if (!active) return;
+        if (signal.aborted || isAbortError(err)) return;
         setRepoError(extractApiError(err, 'Unable to load repository details.').message);
       } finally {
-        if (active) setLoadingRepo(false);
+        if (!signal.aborted) setLoadingRepo(false);
       }
     }
 
     async function loadAnalysis() {
       try {
         setLoadingAnalysis(true);
-        const latest = await getLatestRepositoryAnalysis(id);
-        if (active) setAnalysis(latest);
+        const latest = await getLatestRepositoryAnalysis(id, { signal });
+        if (!signal.aborted) setAnalysis(latest);
       } catch (err) {
-        if (active && err?.response?.status !== 404) {
+        if (!signal.aborted && !isAbortError(err) && err?.response?.status !== 404) {
           setAnalysisError(
             extractApiError(err, 'Unable to check repository analysis status.').message
           );
         }
       } finally {
-        if (active) setLoadingAnalysis(false);
+        if (!signal.aborted) setLoadingAnalysis(false);
       }
     }
 
     load();
-    loadAllFiles();
+    loadAllFiles({ signal });
     loadAnalysis();
 
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [id, loadAllFiles]);
 
-  // Poll while repository is still synchronizing from GitHub
+  // Poll while repository is still synchronizing from GitHub (non-overlapping, pauses when hidden)
   useEffect(() => {
     if (repository?.status !== 'PROCESSING') return undefined;
 
-    const timerId = setInterval(async () => {
-      try {
-        const updated = await getRepository(id);
-        setRepository(updated);
-        if (updated.status === 'CONNECTED') {
-          loadAllFiles();
-        }
-      } catch {
-        // Ignore transient poll errors
-      }
-    }, 2000);
+    let active = true;
+    let timerId = null;
+    let pollController = null;
 
-    return () => clearInterval(timerId);
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = setTimeout(async () => {
+        if (!active) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        pollController = new AbortController();
+        try {
+          const updated = await getRepository(id, { signal: pollController.signal });
+          if (!active) return;
+          setRepository(updated);
+          if (updated.status !== 'PROCESSING') {
+            return;
+          }
+        } catch {
+          // Ignore transient/aborted poll errors
+        }
+        scheduleNext();
+      }, 2500);
+    };
+
+    scheduleNext();
+
+    return () => {
+      active = false;
+      if (timerId) clearTimeout(timerId);
+      pollController?.abort();
+    };
+  }, [id, repository?.status]);
+
+  // Reload file tree automatically without being aborted by polling teardown when ingestion completes
+  useEffect(() => {
+    if (repository?.status === 'PROCESSING') {
+      wasProcessingRef.current = true;
+      return undefined;
+    }
+    if (repository?.status === 'CONNECTED' && wasProcessingRef.current) {
+      wasProcessingRef.current = false;
+      const controller = new AbortController();
+      loadAllFiles({ signal: controller.signal });
+      return () => controller.abort();
+    }
+    return undefined;
   }, [id, repository?.status, loadAllFiles]);
 
   const isAnalysisRunning =
     analysis?.status === 'PENDING' || analysis?.status === 'IN_PROGRESS';
 
-  // Poll while code analysis is running
+  // Poll while code analysis is running (non-overlapping, pauses when hidden)
   useEffect(() => {
     if (!isAnalysisRunning) return undefined;
 
-    const timerId = setInterval(async () => {
-      try {
-        const latest = await getLatestRepositoryAnalysis(id);
-        setAnalysis(latest);
-      } catch {
-        // Ignore transient poll errors
-      }
-    }, 2000);
+    let active = true;
+    let timerId = null;
+    let pollController = null;
 
-    return () => clearInterval(timerId);
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = setTimeout(async () => {
+        if (!active) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        pollController = new AbortController();
+        try {
+          const latest = await getLatestRepositoryAnalysis(id, { signal: pollController.signal });
+          if (!active) return;
+          setAnalysis(latest);
+          if (latest?.status !== 'PENDING' && latest?.status !== 'IN_PROGRESS') {
+            return;
+          }
+        } catch {
+          // Ignore transient/aborted poll errors
+        }
+        scheduleNext();
+      }, 2500);
+    };
+
+    scheduleNext();
+
+    return () => {
+      active = false;
+      if (timerId) clearTimeout(timerId);
+      pollController?.abort();
+    };
   }, [id, isAnalysisRunning]);
 
   // Keep ArchitectureExplorer mounted once visited so filters/zoom/selection persist
@@ -234,47 +317,48 @@ export default function RepositoryDetailPage() {
     }
   }, [viewMode]);
 
-  // Lazy-load and cache selected file content
+  // Lazy-load and LRU-cache selected file content with clean AbortController cancellation
   useEffect(() => {
     const fileId = selectedFile?.id;
     if (!fileId) {
       setSelectedFileDetail(null);
-      return;
+      return undefined;
     }
 
-    const cached = fileContentCacheRef.current.get(fileId);
+    const cache = fileContentCacheRef.current;
+    const cached = cache.get(fileId);
     if (cached) {
+      // Refresh LRU recency
+      cache.delete(fileId);
+      cache.set(fileId, cached);
       setFileDetailError('');
       setLoadingFileDetail(false);
       setSelectedFileDetail(cached);
-      return;
+      return undefined;
     }
 
-    if (inFlightFileIdRef.current === fileId) {
-      return;
-    }
-
-    let active = true;
-    inFlightFileIdRef.current = fileId;
+    const controller = new AbortController();
 
     async function loadContent() {
       try {
         setLoadingFileDetail(true);
         setFileDetailError('');
-        const detail = await getRepositoryFile(id, fileId);
-        fileContentCacheRef.current.set(fileId, detail);
-        if (active) {
-          setSelectedFileDetail(detail);
+        const detail = await getRepositoryFile(id, fileId, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+
+        if (cache.size >= MAX_CACHED_FILE_DETAILS) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) {
+            cache.delete(oldestKey);
+          }
         }
+        cache.set(fileId, detail);
+        setSelectedFileDetail(detail);
       } catch (err) {
-        if (active) {
-          setFileDetailError(extractApiError(err, 'Unable to load file content.').message);
-        }
+        if (controller.signal.aborted || isAbortError(err)) return;
+        setFileDetailError(extractApiError(err, 'Unable to load file content.').message);
       } finally {
-        if (inFlightFileIdRef.current === fileId) {
-          inFlightFileIdRef.current = null;
-        }
-        if (active) {
+        if (!controller.signal.aborted) {
           setLoadingFileDetail(false);
         }
       }
@@ -282,7 +366,7 @@ export default function RepositoryDetailPage() {
 
     loadContent();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [id, selectedFile?.id]);
 
@@ -803,18 +887,27 @@ export default function RepositoryDetailPage() {
         </div>
       )}
 
-      {/* Architecture Explorer Tab (kept mounted once visited to preserve graph state) */}
+      {/* Architecture Explorer Tab (lazy-loaded and kept mounted once visited to preserve graph state) */}
       {architectureMounted && (
         <div className={viewMode === 'architecture' ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
-          <ArchitectureExplorer
-            repositoryId={id}
-            repositoryStatus={repository.status}
-            analysis={analysis}
-            loadingAnalysis={loadingAnalysis}
-            startingAnalysis={startingAnalysis}
-            onStartAnalysis={handleStartAnalysis}
-            onOpenNodeInCodeExplorer={handleOpenArchNodeInCodeExplorer}
-          />
+          <Suspense
+            fallback={
+              <div className="flex min-h-[55vh] items-center justify-center">
+                <Loader2 className="mr-2 h-5 w-5 animate-spin text-cyan-400" />
+                <span className="text-xs text-slate-400">Loading Architecture Explorer...</span>
+              </div>
+            }
+          >
+            <ArchitectureExplorer
+              repositoryId={id}
+              repositoryStatus={repository.status}
+              analysis={analysis}
+              loadingAnalysis={loadingAnalysis}
+              startingAnalysis={startingAnalysis}
+              onStartAnalysis={handleStartAnalysis}
+              onOpenNodeInCodeExplorer={handleOpenArchNodeInCodeExplorer}
+            />
+          </Suspense>
         </div>
       )}
     </div>

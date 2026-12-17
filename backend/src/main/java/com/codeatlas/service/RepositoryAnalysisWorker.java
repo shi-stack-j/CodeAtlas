@@ -1,6 +1,8 @@
 package com.codeatlas.service;
 
 import com.codeatlas.analysis.JavaSourceAnalyzer;
+import com.codeatlas.cache.RepositoryReadCache;
+import com.codeatlas.cache.ShortTtlCache;
 import com.codeatlas.entity.*;
 import com.codeatlas.repository.*;
 import org.slf4j.Logger;
@@ -9,6 +11,10 @@ import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 
@@ -28,6 +34,11 @@ public class RepositoryAnalysisWorker {
     private final RepositoryFileRepository repositoryFileRepository;
     private final JavaSourceAnalyzer javaSourceAnalyzer;
     private final TransactionTemplate transactionTemplate;
+    private final RepositoryReadCache repositoryReadCache;
+
+    // Caches parsed AST outputs by repository snapshot SHA so unchanged re-analysis skips redundant parsing
+    private final ShortTtlCache<String, JavaSourceAnalyzer.RepositoryAnalysisOutput> parsedSnapshotCache =
+            new ShortTtlCache<>(8, Duration.ofMinutes(10));
 
     public RepositoryAnalysisWorker(
             AnalysisRunRepository analysisRunRepository,
@@ -36,7 +47,8 @@ public class RepositoryAnalysisWorker {
             CodeRelationshipRepository codeRelationshipRepository,
             RepositoryFileRepository repositoryFileRepository,
             JavaSourceAnalyzer javaSourceAnalyzer,
-            TransactionTemplate transactionTemplate
+            TransactionTemplate transactionTemplate,
+            RepositoryReadCache repositoryReadCache
     ) {
         this.analysisRunRepository = analysisRunRepository;
         this.analyzedJavaFileRepository = analyzedJavaFileRepository;
@@ -45,6 +57,7 @@ public class RepositoryAnalysisWorker {
         this.repositoryFileRepository = repositoryFileRepository;
         this.javaSourceAnalyzer = javaSourceAnalyzer;
         this.transactionTemplate = transactionTemplate;
+        this.repositoryReadCache = repositoryReadCache;
     }
 
     @Async("codeAnalysisExecutor")
@@ -63,12 +76,16 @@ public class RepositoryAnalysisWorker {
                         .findAllByRepositoryIdAndFileExtensionIgnoreCaseOrderByFilePathAsc(repositoryId, "java");
             });
 
-            if (javaFiles == null) {
-                javaFiles = List.of();
-            }
+            final List<RepositoryFile> loadedJavaFiles = javaFiles != null ? javaFiles : List.of();
 
-            // 2. Parse ASTs and extract structures outside of any database transaction
-            JavaSourceAnalyzer.RepositoryAnalysisOutput output = javaSourceAnalyzer.analyze(javaFiles);
+            // 2. Parse ASTs (or reuse cached output if Java source snapshot is unchanged) outside DB transactions
+            String snapshotKey = buildSnapshotKey(repositoryId, loadedJavaFiles);
+            JavaSourceAnalyzer.RepositoryAnalysisOutput output = parsedSnapshotCache.get(snapshotKey)
+                    .orElseGet(() -> {
+                        JavaSourceAnalyzer.RepositoryAnalysisOutput analyzed = javaSourceAnalyzer.analyze(loadedJavaFiles);
+                        parsedSnapshotCache.put(snapshotKey, analyzed);
+                        return analyzed;
+                    });
 
             // 3. Persist extracted files, symbols, relationships, and run statistics
             transactionTemplate.executeWithoutResult(status -> {
@@ -131,42 +148,86 @@ public class RepositoryAnalysisWorker {
                     analyzedJavaFileRepository.saveAll(persistedFiles);
                 }
 
-                // Persist symbols in parent-before-child order so parent UUIDs resolve cleanly
-                List<CodeSymbol> symbolEntities = new ArrayList<>();
-                Map<String, UUID> tempIdToPersistedId = new HashMap<>();
-
+                // Persist symbols in parent-depth waves using saveAll so Hibernate/MySQL batching inserts all symbols in minimal round trips
+                record PendingSymbol(AnalyzedJavaFile fileEntity, JavaSourceAnalyzer.ExtractedSymbol sym) {
+                }
+                List<PendingSymbol> remaining = new ArrayList<>();
                 for (JavaSourceAnalyzer.AnalyzedFileResult fileResult : output.files()) {
                     AnalyzedJavaFile fileEntity = tempFileByPath.get(fileResult.filePath());
                     if (fileEntity == null) {
                         continue;
                     }
                     for (JavaSourceAnalyzer.ExtractedSymbol sym : fileResult.symbols()) {
+                        remaining.add(new PendingSymbol(fileEntity, sym));
+                    }
+                }
+
+                Map<String, UUID> tempIdToPersistedId = new HashMap<>(remaining.size() * 2);
+                while (!remaining.isEmpty()) {
+                    List<CodeSymbol> waveEntities = new ArrayList<>();
+                    List<String> waveTempIds = new ArrayList<>();
+                    List<PendingSymbol> nextRemaining = new ArrayList<>();
+
+                    for (PendingSymbol item : remaining) {
+                        JavaSourceAnalyzer.ExtractedSymbol sym = item.sym();
+                        UUID resolvedParentId = null;
+                        if (sym.parentTempId() != null) {
+                            resolvedParentId = tempIdToPersistedId.get(sym.parentTempId());
+                            if (resolvedParentId == null) {
+                                nextRemaining.add(item);
+                                continue;
+                            }
+                        }
+
                         CodeSymbol entity = new CodeSymbol();
                         entity.setAnalysisRun(run);
-                        entity.setFileAnalysis(fileEntity);
+                        entity.setFileAnalysis(item.fileEntity());
                         entity.setSymbolName(sym.symbolName());
                         entity.setQualifiedName(sym.qualifiedName());
                         entity.setSymbolType(sym.symbolType());
                         entity.setModifiers(sym.modifiers());
                         entity.setReturnOrFieldType(sym.returnOrFieldType());
                         entity.setParametersSummary(sym.parametersSummary());
+                        entity.setParentSymbolId(resolvedParentId);
                         entity.setParentSymbolName(sym.parentSymbolName());
                         entity.setAnnotations(sym.annotations());
                         entity.setSpringAnnotations(sym.springAnnotations());
                         entity.setStartLine(sym.startLine());
                         entity.setEndLine(sym.endLine());
 
-                        CodeSymbol savedSym = codeSymbolRepository.save(entity);
-                        tempIdToPersistedId.put(sym.tempId(), savedSym.getId());
-                        if (sym.parentTempId() != null) {
-                            savedSym.setParentSymbolId(tempIdToPersistedId.get(sym.parentTempId()));
-                            symbolEntities.add(savedSym);
-                        }
+                        waveEntities.add(entity);
+                        waveTempIds.add(sym.tempId());
                     }
-                }
 
-                if (!symbolEntities.isEmpty()) {
-                    codeSymbolRepository.saveAll(symbolEntities);
+                    if (waveEntities.isEmpty()) {
+                        // Safety guard against orphan parent references: persist remaining items as roots
+                        for (PendingSymbol item : nextRemaining) {
+                            JavaSourceAnalyzer.ExtractedSymbol sym = item.sym();
+                            CodeSymbol entity = new CodeSymbol();
+                            entity.setAnalysisRun(run);
+                            entity.setFileAnalysis(item.fileEntity());
+                            entity.setSymbolName(sym.symbolName());
+                            entity.setQualifiedName(sym.qualifiedName());
+                            entity.setSymbolType(sym.symbolType());
+                            entity.setModifiers(sym.modifiers());
+                            entity.setReturnOrFieldType(sym.returnOrFieldType());
+                            entity.setParametersSummary(sym.parametersSummary());
+                            entity.setParentSymbolName(sym.parentSymbolName());
+                            entity.setAnnotations(sym.annotations());
+                            entity.setSpringAnnotations(sym.springAnnotations());
+                            entity.setStartLine(sym.startLine());
+                            entity.setEndLine(sym.endLine());
+                            waveEntities.add(entity);
+                            waveTempIds.add(sym.tempId());
+                        }
+                        nextRemaining.clear();
+                    }
+
+                    List<CodeSymbol> savedWave = codeSymbolRepository.saveAll(waveEntities);
+                    for (int idx = 0; idx < savedWave.size(); idx++) {
+                        tempIdToPersistedId.put(waveTempIds.get(idx), savedWave.get(idx).getId());
+                    }
+                    remaining = nextRemaining;
                 }
 
                 List<CodeRelationship> relationshipEntities = output.relationships().stream()
@@ -218,6 +279,7 @@ public class RepositoryAnalysisWorker {
 
                 analysisRunRepository.save(run);
             });
+            repositoryReadCache.evictRepositoryAnalysis(repositoryId);
         } catch (Exception ex) {
             log.error("Unexpected failure during code analysis for analysisRunId={}", analysisRunId, ex);
             transactionTemplate.executeWithoutResult(status ->
@@ -228,6 +290,26 @@ public class RepositoryAnalysisWorker {
                         analysisRunRepository.save(run);
                     })
             );
+            repositoryReadCache.evictRepositoryAnalysis(repositoryId);
+        }
+    }
+
+    private static String buildSnapshotKey(UUID repositoryId, List<RepositoryFile> javaFiles) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(repositoryId.toString().getBytes(StandardCharsets.UTF_8));
+            for (RepositoryFile rf : javaFiles) {
+                if (rf.getId() != null) {
+                    md.update(rf.getId().toString().getBytes(StandardCharsets.UTF_8));
+                }
+                if (rf.getBlobSha() != null) {
+                    md.update(rf.getBlobSha().getBytes(StandardCharsets.UTF_8));
+                }
+                md.update((byte) '|');
+            }
+            return repositoryId + ":" + Base64.getEncoder().encodeToString(md.digest());
+        } catch (NoSuchAlgorithmException ex) {
+            return repositoryId + ":" + javaFiles.size();
         }
     }
 }

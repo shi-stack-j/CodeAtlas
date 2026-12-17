@@ -15,7 +15,7 @@ import Button from '../common/Button';
 import Badge from '../common/Badge';
 import { useAuth } from '../../hooks/useAuth';
 import { isValidGitHubRepoUrl } from '../../utils/formatters';
-import { prefersReducedMotion } from '../../utils/webgl';
+import { prefersReducedMotion, supportsWebGL } from '../../utils/webgl';
 
 const HeroCodeNetwork3D = lazy(() => import('../three/HeroCodeNetwork3D'));
 
@@ -25,6 +25,7 @@ export default function HeroSection() {
   const [repoUrl, setRepoUrl] = useState('');
   const [notice, setNotice] = useState(null);
   const heroRootRef = useRef(null);
+  const shouldLoad3D = supportsWebGL() && !prefersReducedMotion();
 
   useEffect(() => {
     if (prefersReducedMotion() || !heroRootRef.current) {
@@ -197,15 +198,22 @@ export default function HeroSection() {
               </div>
 
               <div className="relative h-[320px] w-full sm:h-[380px]">
-                <Suspense
-                  fallback={
-                    <div className="flex h-full items-center justify-center font-mono text-xs text-slate-400">
-                      Initializing 3D Topology...
-                    </div>
-                  }
-                >
-                  <HeroCodeNetwork3D className="h-full w-full" />
-                </Suspense>
+                {shouldLoad3D ? (
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full items-center justify-center font-mono text-xs text-slate-400">
+                        Initializing 3D Topology...
+                      </div>
+                    }
+                  >
+                    <HeroCodeNetwork3D className="h-full w-full" />
+                  </Suspense>
+                ) : (
+                  <div className="flex h-full flex-col items-center justify-center rounded-xl border border-slate-800/70 bg-slate-950/60 p-6 text-center font-mono text-xs text-slate-400">
+                    <Layers className="mb-2 h-6 w-6 text-cyan-400" />
+                    <span>Static Topology Preview (WebGL disabled or reduced motion enabled)</span>
+                  </div>
+                )}
 
                 {/* HUD Telemetry Overlay Pills */}
                 <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2">

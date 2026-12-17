@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -48,7 +48,7 @@ function getFileIcon(extension, name) {
   return FileCode2;
 }
 
-function FileTreeNode({
+const FileTreeNode = memo(function FileTreeNode({
   node,
   depth = 0,
   expandedFolders,
@@ -126,7 +126,7 @@ function FileTreeNode({
       </span>
     </button>
   );
-}
+});
 
 export default function FileTreeSidebar({
   repositoryId,
@@ -192,42 +192,59 @@ export default function FileTreeSidebar({
     analysis &&
     (analysis.status === 'COMPLETED' || analysis.status === 'COMPLETED_WITH_ERRORS');
 
-  const fetchSymbols = async (page = 0) => {
-    if (!hasCompletedAnalysis || !analysis?.id) return;
-    try {
-      setLoadingSymbols(true);
-      setSymbolError('');
-      const res = await listCodeSymbols(repositoryId, analysis.id, {
-        symbolType,
-        query: symbolQuery.trim(),
-        page,
-        size: 30,
-      });
-      setSymbolPage(res);
-    } catch (err) {
-      setSymbolError(extractApiError(err, 'Unable to search symbols.').message);
-    } finally {
-      setLoadingSymbols(false);
-    }
-  };
+  const symbolsAbortRef = useRef(null);
+
+  const fetchSymbols = useCallback(
+    async (page = 0) => {
+      if (!hasCompletedAnalysis || !analysis?.id) return;
+      symbolsAbortRef.current?.abort();
+      const controller = new AbortController();
+      symbolsAbortRef.current = controller;
+      try {
+        setLoadingSymbols(true);
+        setSymbolError('');
+        const res = await listCodeSymbols(repositoryId, analysis.id, {
+          symbolType,
+          query: symbolQuery.trim(),
+          page,
+          size: 30,
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setSymbolPage(res);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted && err?.name !== 'AbortError' && err?.code !== 'ERR_CANCELED') {
+          setSymbolError(extractApiError(err, 'Unable to search symbols.').message);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingSymbols(false);
+        }
+      }
+    },
+    [hasCompletedAnalysis, repositoryId, analysis?.id, symbolType, symbolQuery]
+  );
 
   useEffect(() => {
     if (sidebarMode !== 'symbols' || !hasCompletedAnalysis) return undefined;
     const timer = setTimeout(() => {
       fetchSymbols(0);
-    }, 180);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebarMode, hasCompletedAnalysis, analysis?.id, symbolQuery, symbolType]);
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      symbolsAbortRef.current?.abort();
+    };
+  }, [sidebarMode, hasCompletedAnalysis, fetchSymbols]);
 
-  const toggleFolder = (path) => {
+  const toggleFolder = useCallback((path) => {
     setExpandedFolders((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
       return next;
     });
-  };
+  }, []);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-atlas-surface">

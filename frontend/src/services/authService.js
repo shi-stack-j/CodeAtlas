@@ -90,13 +90,22 @@ export async function resendAuthOtp({ challengeId, email, purpose }) {
   return response.data;
 }
 
+let inFlightRefreshPromise = null;
+
 export async function refreshSession() {
-  const response = await apiClient.post(
-    '/api/v1/auth/refresh',
-    {},
-    { _skipAuth: true, _skipAuthRefresh: true }
-  );
-  return response.data;
+  if (!inFlightRefreshPromise) {
+    inFlightRefreshPromise = apiClient
+      .post(
+        '/api/v1/auth/refresh',
+        {},
+        { _skipAuth: true, _skipAuthRefresh: true }
+      )
+      .then((response) => response.data)
+      .finally(() => {
+        inFlightRefreshPromise = null;
+      });
+  }
+  return inFlightRefreshPromise;
 }
 
 export async function logoutUser() {
