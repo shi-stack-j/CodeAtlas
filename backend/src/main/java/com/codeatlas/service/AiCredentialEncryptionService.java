@@ -1,6 +1,7 @@
 package com.codeatlas.service;
 
 import com.codeatlas.exception.CredentialConfigurationException;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -28,10 +29,13 @@ public class AiCredentialEncryptionService {
 
     private final SecretKey secretKey;
     private final String configurationError;
+    private final String appPhase;
 
     public AiCredentialEncryptionService(
-            @Value("${app.ai.credential-encryption-key:}") String base64Key
+            @Value("${app.ai.credential-encryption-key:}") String base64Key,
+            @Value("${app.phase:development}") String appPhase
     ) {
+        this.appPhase = appPhase;
         if (base64Key == null || base64Key.isBlank()) {
             this.secretKey = null;
             this.configurationError =
@@ -54,6 +58,15 @@ public class AiCredentialEncryptionService {
 
         this.secretKey = parsedKey;
         this.configurationError = error;
+    }
+
+    @PostConstruct
+    public void validateStartupConfiguration() {
+        boolean isProductionPhase = "production".equalsIgnoreCase(appPhase);
+        if (isProductionPhase && (secretKey == null || configurationError != null)) {
+            String message = configurationError != null ? configurationError : "Credential encryption is not configured for production.";
+            throw new IllegalStateException("Production startup failed: " + message);
+        }
     }
 
     public record EncryptedCredential(String ciphertextBase64, String ivBase64, String maskedKey) {
@@ -105,7 +118,7 @@ public class AiCredentialEncryptionService {
 
     public static String maskApiKey(String rawKey) {
         if (rawKey == null || rawKey.isBlank()) {
-            return null;
+            return "••••••••";
         }
         String trimmed = rawKey.trim();
         if (trimmed.length() <= 4) {

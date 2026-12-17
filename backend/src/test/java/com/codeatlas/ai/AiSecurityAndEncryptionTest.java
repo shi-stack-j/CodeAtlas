@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.net.InetAddress;
 import java.util.Base64;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -19,7 +20,7 @@ class AiSecurityAndEncryptionTest {
 
     @Test
     void encryptsWithUniqueIvPerOperationAndDecryptsCorrectly() {
-        AiCredentialEncryptionService service = new AiCredentialEncryptionService(TEST_KEY);
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService(TEST_KEY, "development");
 
         var first = service.encrypt("sk-live-secret-key-9876");
         var second = service.encrypt("sk-live-secret-key-9876");
@@ -37,12 +38,12 @@ class AiSecurityAndEncryptionTest {
 
     @Test
     void failsSafelyWhenEncryptionKeyIsMissingOrInvalid() {
-        AiCredentialEncryptionService missing = new AiCredentialEncryptionService("");
+        AiCredentialEncryptionService missing = new AiCredentialEncryptionService("", "development");
         assertThatThrownBy(() -> missing.encrypt("sk-secret-1234"))
                 .isInstanceOf(CredentialConfigurationException.class);
 
         AiCredentialEncryptionService shortKey = new AiCredentialEncryptionService(
-                Base64.getEncoder().encodeToString("too-short".getBytes())
+                Base64.getEncoder().encodeToString("too-short".getBytes()), "development"
         );
         assertThatThrownBy(() -> shortKey.encrypt("sk-secret-1234"))
                 .isInstanceOf(CredentialConfigurationException.class);
@@ -75,5 +76,57 @@ class AiSecurityAndEncryptionTest {
                 .isInstanceOf(BadRequestException.class);
         assertThatThrownBy(() -> validator.validateAndNormalize("https://user:pass@api.public-llm.example/v1"))
                 .isInstanceOf(BadRequestException.class);
+    }
+
+    @Test
+    void masksKeysCorrectly() {
+        assertThat(AiCredentialEncryptionService.maskApiKey("sk-1")).isEqualTo("••••••••");
+        assertThat(AiCredentialEncryptionService.maskApiKey("sk-live-secret-key-9876")).isEqualTo("••••••••••••9876");
+        assertThat(AiCredentialEncryptionService.maskApiKey("")).isEqualTo("••••••••");
+        assertThat(AiCredentialEncryptionService.maskApiKey(null)).isEqualTo("••••••••");
+        assertThat(AiCredentialEncryptionService.maskApiKey("   ")).isEqualTo("••••••••");
+    }
+
+    @Test
+    void productionStartupFailsWithMissingKey() {
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService("", "production");
+        assertThatThrownBy(service::validateStartupConfiguration)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup failed")
+                .hasMessageContaining("Credential encryption is not configured");
+    }
+
+    @Test
+    void productionStartupFailsWithInvalidBase64() {
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService("not-valid-base64-!!!", "production");
+        assertThatThrownBy(service::validateStartupConfiguration)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup failed")
+                .hasMessageContaining("Invalid CODEATLAS_CREDENTIAL_ENCRYPTION_KEY format");
+    }
+
+    @Test
+    void productionStartupFailsWithWrongKeyLength() {
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService(
+                Base64.getEncoder().encodeToString("too-short-key".getBytes()), "production"
+        );
+        assertThatThrownBy(service::validateStartupConfiguration)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Production startup failed")
+                .hasMessageContaining("Invalid CODEATLAS_CREDENTIAL_ENCRYPTION_KEY length");
+    }
+
+    @Test
+    void productionStartupSucceedsWithValidKey() {
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService(
+                Base64.getEncoder().encodeToString("0123456789abcdef0123456789abcdef".getBytes()), "production"
+        );
+        assertDoesNotThrow(service::validateStartupConfiguration);
+    }
+
+    @Test
+    void nonProductionStartupSucceedsWithoutKey() {
+        AiCredentialEncryptionService service = new AiCredentialEncryptionService("", "test");
+        assertDoesNotThrow(service::validateStartupConfiguration);
     }
 }
