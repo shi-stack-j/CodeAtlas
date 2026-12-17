@@ -1,0 +1,29 @@
+# CodeAtlas Backend — Docker context exclusions
+# Environment files (never copy secrets into the image)
+.env
+.env.local
+.env.*.local
+*.env
+backend/.env
+
+# Build outputs
+target/
+*.class
+
+# Logs
+*.log
+run*.log
+
+# Test outputs & scratch files
+test_output*.txt
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# OS
+.DS_Store
